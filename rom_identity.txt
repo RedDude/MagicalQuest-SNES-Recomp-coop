@@ -1,0 +1,26 @@
+# ROM identity for Magical Quest Starring Mickey Mouse, The — the single source of truth.
+#
+# Read by three consumers, so a revision change is made once, here:
+#   - the build   (CMake generates snesrecomp_rom_identity.h from this file)
+#   - tools/regen.sh
+#   - .github/workflows/release.yml
+#
+# Format is `key = value`, one per line; `#` starts a comment. Values may be
+# quoted. Leaving a digest empty means the build cannot verify a ROM it is
+# handed — it will say so rather than accept it.
+
+display_name    = Magical Quest Starring Mickey Mouse, The
+rom_file        = Magical Quest Starring Mickey Mouse, The (USA) (Rev 1).sfc
+# Every digest of the bare image (copier header stripped), so the Retro
+# catalog can take a submission's identity from this file rather than ask
+# the submitter to hash the ROM again. The build verifies on crc32/sha256.
+expected_crc32  = bb24ece5
+expected_md5    = 56f6c071c5b83b60333ddc830273b274
+expected_sha1   = a71fcc7008bcb419ed404d2e27cdae0066d36e4e
+expected_sha256 = b6778fd2ba0dbe967c1a2c015e1ba89ec8c3b151757cdc7019baf17792b5aff9
+rom_size        = 1048576
+mapping         = lorom
+region          = USA
+# What a mod package's [[target]] game_id must name to apply to this title
+# (snesrecomp/docs/MOD_PACKAGES.md). Stable across revisions on purpose.
+game_id         = magicalqueststarringmickeymousethe-usa
