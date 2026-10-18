@@ -25,3 +25,24 @@
 /input.ini
 
 .DS_Store
+
+# Local backups and temporary investigation files
+/backup_antes_cfg_roots/
+/tier2_audit/
+/tier2_teste/
+*.obj
+*.bak
+*.backup
+*.backup_*
+*.widescreen-save
+/last_run_report.json
+
+# Local build and test artifacts
+/build/
+/build-*/
+/dist/
+/saves/
+
+# Local backup files inside framework submodule
+/snesrecomp/**/*.backup
+/snesrecomp/**/*.backup_*

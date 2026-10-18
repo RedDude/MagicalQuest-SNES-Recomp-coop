@@ -1,5 +1,5 @@
 /*
- * Magical Quest Starring Mickey Mouse, The — desktop host shim.
+ * Magical Quest Starring Mickey Mouse, The - desktop host shim.
  *
  * Identity and hooks, nothing else. The host itself is the framework's
  * (snesrecomp/runner/src/desktop/host_main.h): the pre-boot launcher, ROM
@@ -26,7 +26,10 @@
  */
 
 #include "host_main.h"
+#include "desktop/display_aspect.h"
 #include "game_rtl.h"
+#include "common_rtl.h"
+#include "snes/ppu.h"
 #include "snesrecomp_rom_identity.h"  /* generated from rom_identity.txt */
 
 #ifndef __ANDROID__
@@ -42,6 +45,16 @@
 #define SNES_GAME_VERSION "dev"
 #endif
 
+
+static void MickeyPrepareFrame(
+    int drawable_w, int drawable_h,
+    int *frame_w, int *frame_h)
+{
+    (void)drawable_w;
+    (void)drawable_h;
+    *frame_w = 256;
+    *frame_h = 224;
+}
 static const SnesDesktopHostGame kGameHost = {
     .display_name        = "Magical Quest Starring Mickey Mouse, The",
     .window_title        = "Magical Quest Starring Mickey Mouse, The",
@@ -52,6 +65,9 @@ static const SnesDesktopHostGame kGameHost = {
     .game_id             = SNESRECOMP_ROM_GAME_ID,
     .build_version       = SNES_GAME_VERSION,
     .game_info           = &kGameInfo,
+    .widescreen_supported = 0,
+    .native_widescreen    = 0,
+    .prepare_frame        = MickeyPrepareFrame,
     .num_players         = 2,
     /* Battery-backed SRAM shows the launcher's SAVES panel. Leave NULL for a
      * title without one. The path is exe-relative. */

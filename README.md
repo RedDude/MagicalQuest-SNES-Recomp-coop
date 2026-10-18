@@ -13,10 +13,10 @@ Mickey Mouse embarks on a magical adventure through colorful worlds to rescue Mi
 
 ## Status
 
-Scaffolded on 2026-10-16 — **not yet a working port.** The layout, build,
-regeneration pipeline, CI, and packaging are wired up; the game does not run
-until the host work in `src/game_rtl.c` is done. See
-[Porting from here](#porting-from-here).
+Updated on 2026-10-17 — the game has been built and launched locally.
+The desktop display has been restored to the original 4:3 aspect ratio.
+Further testing and cleanup are still in progress. See the build and run
+instructions below.
 
 ## ROM identity
 
@@ -83,25 +83,14 @@ than mis-executing ten frames in.
 | `scripts/` | `package_release.sh` — player-facing zip |
 | `framework_pins.txt` | Exact framework commits this project was scaffolded against |
 
-## Porting from here
+## Current progress
 
-The scaffold stops where the game-specific work starts. In rough order:
+- The game has been built and launched locally.
+- The desktop display is configured for the original 4:3 aspect ratio.
+- Startup vectors I_RESET and I_NMI are enabled in the recompilation configuration.
+- Further gameplay testing and cleanup are still in progress.
 
-1. **Make it boot.** `src/game_rtl.c` holds the frame driver. It starts on
-   the framework's beam-aligned driver (`snesrecomp/runner/src/beam_frame_driver.h`):
-   one frame per PPU field, interrupts taken where the beam latches them,
-   the field rasterized from the raster journal. A title whose main loop it
-   does not fit replaces those calls with its own driver.
-2. **Name things.** Add entries to `recomp/symbols.toml` as you identify
-   routines, then re-run `tools/regen.sh`. Set `emit = true` to promote one
-   into ahead-of-time analysis; leave it false to keep it interpreted.
-   Regen synchronizes the marked blocks in each bank cfg, creating missing
-   configs. Only proven variants become AOT code. See `recomp/README.md`.
-3. **Resolve dispatch misses.** After every run, deal with unresolved
-   indirect targets before anything else — they are the reason a port
-   diverges, and they are cheap to fix early.
-4. **Never synthesise a result** to get past uncovered code, and never edit
-   `src/gen/` by hand. Fix the config or the framework and regenerate.
+Review local changes before running tools/regen.sh.
 
 ## Multiplayer
 
