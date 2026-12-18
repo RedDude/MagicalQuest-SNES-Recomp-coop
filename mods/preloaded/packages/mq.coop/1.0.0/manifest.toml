@@ -36,3 +36,18 @@ label = "Minnie"
 [[option.choice]]
 value = "none"
 label = "Mickey (game sprites)"
+
+[[option]]
+feature = "coop"
+id = "push"
+label = "Enemies push players back"
+type = "choice"
+default = "off"
+
+[[option.choice]]
+value = "off"
+label = "No (default)"
+
+[[option.choice]]
+value = "on"
+label = "Yes (original game)"

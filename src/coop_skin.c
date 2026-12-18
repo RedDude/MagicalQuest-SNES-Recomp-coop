@@ -61,6 +61,8 @@ static struct {
 
 /* Latched each simulated frame by coop.c */
 static struct { int valid, x, y, left, state, frame, costume, hud, face, face_x, grey; unsigned tick, frames; int slot, blink; } P;
+static int s_prio = -1;                 /* sprite priority of P1's body (coop.c), -1 = unknown */
+void MickeyCoopSkinPrio(int prio) { s_prio = prio; }
 static void build_objects(void);
 void MickeyCoopSkinHud(int on, int face, int face_x, int grey) { P.hud = on; P.face = face; P.face_x = face_x; P.grey = grey; build_objects(); }
 
@@ -149,6 +151,8 @@ int MickeyCoopSkinLoad(const char *dir)
 }
 
 int MickeyCoopSkinActive(void) { return S.loaded; }
+/* Start of a host frame: rebuild against the OAM that frame will show. */
+void MickeyCoopSkinRefresh(void) { if (S.loaded) build_objects(); }
 /* `face` as a 64x32 sheet of 16x16 icons: columns left to right = normal,
  * magician, firefighter, climber; top row worn (selected), bottom row grey
  * (not selected: picking / transforming). */
@@ -214,6 +218,23 @@ static uint16_t s_p2px[P2_MAX_W * P2_MAX_H], s_facepx[16 * 16];
 
 static uint16_t rgb15(uint32_t r, uint32_t g, uint32_t b) { return (uint16_t)(0x8000 | r >> 3 | (g >> 3) << 5 | (b >> 3) << 10); }
 
+/* P1's body in the PPU's OAM: the first run of palette-0 sprites on tiles
+ * $00-$1F of the first name table (his dynamic tiles). Returns the last slot
+ * of that run and its attribute byte, or -1. */
+static int p1_last_slot(uint8_t *attr)
+{
+    if (!g_ppu) return -1;
+    int last = -1;
+    for (int s = 0; s < 128; s++) {
+        uint16_t pos = g_ppu->oam[s * 2], ta = g_ppu->oam[s * 2 + 1];
+        uint8_t y = (uint8_t)(pos >> 8), tile = (uint8_t)ta, a = (uint8_t)(ta >> 8);
+        int body = y < 224 && tile < 0x20 && !(a & 0x0F);
+        if (body) { last = s; *attr = a; }
+        else if (last >= 0) break;
+    }
+    return last;
+}
+
 static int build_p2(PpuExtraObject *o)
 {
     int f = S.def_frame;
@@ -239,12 +260,23 @@ static int build_p2(PpuExtraObject *o)
             s_p2px[y * w + x] = p[3] < 128 ? 0 : rgb15(p[0], p[1], p[2]);
         }
     uint8_t attr = g_ram[0xFA83], sy = g_ram[0xFA81];      /* P1's first sprite */
+    int last = p1_last_slot(&attr);
+    if (last >= 0) sy = 0;
     memset(o, 0, sizeof *o);
     o->x = P.x + S.off_x - (x1 - x0) / 2;
     o->y = P.y + S.off_y - y1;
     o->width = (uint16_t)w; o->height = (uint16_t)h; o->stride = (uint16_t)w;
-    o->priority = sy < 224 ? (attr >> 4) & 3 : 2;
-    o->oamSlot = (uint8_t)P.slot; o->order = 1;
+    /* P1's own body priority (coop.c reads it from his sprites). The first
+     * sprite of the buffer is not always his: in the 1-1 cutscene it had
+     * priority 1, so she went behind BG1 and showed only through the
+     * wizard's colour math (OBJ on the subscreen, added to BG1). */
+    o->priority = last >= 0 ? (attr >> 4) & 3 : s_prio >= 0 ? (uint8_t)s_prio : sy < 224 ? (attr >> 4) & 3 : 2;
+    /* Right behind P1's last body sprite in the OAM being shown (order 1 ties
+     * after his slot, before the next native sprite): behind all of Mickey,
+     * in front of what is drawn after him (the item she holds). The slot
+     * from the buffer being built was a frame ahead of that OAM, so when the
+     * sprite count before Mickey changed she landed among his pieces. */
+    o->oamSlot = (uint8_t)(last >= 0 ? last : P.slot); o->order = 1;
     o->pixels = s_p2px;
     return 1;
 }

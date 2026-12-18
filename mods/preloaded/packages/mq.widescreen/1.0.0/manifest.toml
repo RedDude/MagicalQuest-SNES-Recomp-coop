@@ -1,0 +1,23 @@
+format_version = 1
+id = "mq.widescreen"
+version = "1.0.0"
+name = "Widescreen"
+author = "Magical Quest Recomp"
+description = "Levels fill a wide window: the picture grows sideways with the window's shape (16:9 adds about 46 px a side). Menus, the map and cutscenes keep the stock 4:3 picture."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "magicalqueststarringmickeymousethe-usa"
+rom_sha256 = "b6778fd2ba0dbe967c1a2c015e1ba89ec8c3b151757cdc7019baf17792b5aff9"
+
+[[feature]]
+id = "widescreen"
+name = "Widescreen levels"
+description = "Draw the level past the 4:3 edges when the window is wider."
+group = "Graphics"
+default_enabled = true
+
+[[plugin]]
+feature = "widescreen"
+id = "mq.widescreen"

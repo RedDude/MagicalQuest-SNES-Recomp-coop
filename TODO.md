@@ -18,20 +18,18 @@ Apertar F10 abre um menu com:
 - [ ] Escolher fase direto pelo menu (fase = world $02AB + area $02AC; MQ_START_LEVEL em main.c já faz isso no boot; falta trocar de fase com o jogo rodando)
 
 ## Bugs / ajustes
-- [ ] Z-index da Minnie: aparece por baixo da porta; itens aparecem sobre a mão dela
+- [x] Z-index da Minnie: aparece por baixo da porta; itens aparecem sobre a mão dela (coop_skin.c p1_last_slot: logo atrás do último sprite do Mickey na OAM exibida)
 - [x] Mickey anda para a direita toda vez que entra numa porta (não deveria) — a passada da P2 (roda antes) consumia a flag $02BB da queda inicial; agora coop.c a preserva
-- [ ] Minnie morre definitivamente por falta de vidas → a música não volta
+- [x] Minnie morre definitivamente por falta de vidas → a música não volta, player 1 morre parece que a musica n volta (a música da fase não passava pelo hook; agora lida do anel $030A)
 - [ ] Minnie não parece "piscar" durante a invulnerabilidade
+- [x] pegar o coração que aumenta a quantidade de coração deveria servir pros dois players (share_max_hearts)
+- [ ] camera coop quebra os chefes
+= [ ] minnei precisa da pose de vitoria no fim da fase
 
 ### Sem vidas → balão
-- [ ] Player sem vidas volta como balão, mas não consegue sair sozinho; o outro player precisa soltá-lo
 - [ ] Ao soltar do balão em posição inválida (dentro de parede/chão), colocar na última posição de chão válida do outro player
 
-### Cutscene inicial (após passar pela porta) — comportamento inconsistente
-- [ ] Minnie fica opaca e se mexe durante a cutscene; sprites da porta corrompem
-- [ ] Minnie deve ser teleportada para o lado esquerdo do Mickey e ficar parada
-- [ ] Blocos já estão liberados e o Mickey fica parado "olhando" mesmo sem a cutscene
-
 ## Features
-- [ ] Botão de correr (como mod; escolhi o recompile por parecer ter suporte a mods)
+- [x] Widescreen (mod mq.widescreen, src/widescreen.c): largura pela forma da janela, MQ_WS=<px> força
+- [ ] Widescreen: inimigos podem surgir dentro da margem (spawn em câmera+$110); não verificado
 - [ ] Slowdown após abrir as caixas (provavelmente já resolvido numa "fastrom" — checar como)

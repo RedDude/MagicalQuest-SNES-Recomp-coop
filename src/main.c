@@ -46,13 +46,15 @@
 #endif
 
 
+int MickeyWsFrameWidth(int drawable_w, int drawable_h);           /* src/widescreen.c */
+void MickeyWsBeforeFrame(void);
+void MickeyWsOnRomLoaded(const uint8_t *rom, size_t size);
+int MickeyWsBlankMargins(uint8_t *dst, size_t pitch, int fw, int fh);
 static void MickeyPrepareFrame(
     int drawable_w, int drawable_h,
     int *frame_w, int *frame_h)
 {
-    (void)drawable_w;
-    (void)drawable_h;
-    *frame_w = 256;
+    *frame_w = MickeyWsFrameWidth(drawable_w, drawable_h);   /* 256 unless mq.widescreen */
     *frame_h = 224;
 }
 /* Dev aid: MQ_FREEZE_TIMER=1 pins the in-game clock (see MickeyBeforeRunFrame). */
@@ -68,6 +70,7 @@ int  MickeyCheatsOpen(void);
 void MickeyCheatsDraw(uint8_t *dst, size_t pitch, int fw, int fh);
 void MickeyCheatsOnRomLoaded(const uint8_t *rom, size_t size);
 void MickeyCoopHudFrame(void);
+void MickeyCoopSkinRefresh(void);
 static void MickeyBeforeRunFrame(void)
 {
     static int freeze = -1;
@@ -79,6 +82,8 @@ static void MickeyBeforeRunFrame(void)
     if (freeze || MickeyCoopEnabled()) g_ram[0x0360] = 0x40;
     MickeyCoopHudFrame();
     MickeyCheatsBeforeFrame();
+    MickeyCoopSkinRefresh();
+    MickeyWsBeforeFrame();
 }
 
 /* Dev aid: MQ_START_LEVEL="<world>:<area>[:1p|2p][:<costume>]" boots straight
@@ -96,11 +101,14 @@ static void MickeyBeforeRunFrame(void)
 #include <stdio.h>
 void MickeyCoopOnRomLoaded(uint8_t *rom, size_t size);   /* src/coop.c */
 void MickeyCoinsOnRomLoaded(uint8_t *rom, size_t size);  /* src/coins.c */
+void MickeyRunOnRomLoaded(const uint8_t *rom, size_t size);   /* src/run.c */
 static void MickeyOnRomLoaded(const uint8_t *rom_const, size_t size)
 {
     MickeyCoopOnRomLoaded((uint8_t *)rom_const, size);
     MickeyCoinsOnRomLoaded((uint8_t *)rom_const, size);
     MickeyCheatsOnRomLoaded(rom_const, size);
+    MickeyRunOnRomLoaded(rom_const, size);
+    MickeyWsOnRomLoaded(rom_const, size);
     const char *spec = getenv("MQ_START_LEVEL");
     if (!spec || !*spec || size < 0x40000) return;
     int world = 0, area = 0, costume = 0, two_p = 1;
@@ -144,9 +152,11 @@ static int MickeyDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field, int
 {
     int open = MickeyCheatsOpen();
     int shot = MickeyDevShotEnabled();
-    if (!MickeyCoopSkinActive() && !open && !shot) return 0;   /* host copies the PPU frame */
+    int blank = MickeyWsBlankMargins(NULL, 0, fw, 0);         /* outside a level, wide frame */
+    if (!MickeyCoopSkinActive() && !open && !shot && !blank) return 0;   /* host copies the PPU frame */
     if (MickeyCoopSkinActive()) MickeyCoopDrawFrame(dst, pitch, field, fw, fh, alpha);
     else for (int y = 0; y < fh; y++) memcpy(dst + (size_t)y * pitch, field + (size_t)y * fw * 4, (size_t)fw * 4);
+    MickeyWsBlankMargins(dst, pitch, fw, fh);
     MickeyCheatsDraw(dst, pitch, fw, fh);
     MickeyDevShot(dst, pitch, fw, fh);
     return 1;
@@ -166,7 +176,7 @@ static const SnesDesktopHostGame kGameHost = {
     .build_version       = SNES_GAME_VERSION,
     .game_info           = &kGameInfo,
     .widescreen_supported = 0,
-    .native_widescreen    = 0,
+    .native_widescreen    = 1,
     .prepare_frame        = MickeyPrepareFrame,
     .num_players         = 2,
     /* Battery-backed SRAM shows the launcher's SAVES panel. Leave NULL for a

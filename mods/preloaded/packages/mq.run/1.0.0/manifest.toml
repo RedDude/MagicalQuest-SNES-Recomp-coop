@@ -1,0 +1,23 @@
+format_version = 1
+id = "mq.run"
+version = "1.0.0"
+name = "Run button"
+author = "Magical Quest Recomp"
+description = "Hold X while walking to run, with the game's own run animation. Works for both players."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "magicalqueststarringmickeymousethe-usa"
+rom_sha256 = "b6778fd2ba0dbe967c1a2c015e1ba89ec8c3b151757cdc7019baf17792b5aff9"
+
+[[feature]]
+id = "run"
+name = "Run with X"
+description = "Hold X and a direction to run as fast as down a slope."
+group = "Gameplay"
+default_enabled = true
+
+[[plugin]]
+feature = "run"
+id = "mq.run"
