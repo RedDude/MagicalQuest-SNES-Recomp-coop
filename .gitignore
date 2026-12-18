@@ -46,3 +46,16 @@
 # Local backup files inside framework submodule
 /snesrecomp/**/*.backup
 /snesrecomp/**/*.backup_*
+
+# Art/ROM-derived assets and local release files: not committed
+/assets/
+/mods/preloaded/packages/mq.coop/**/*.png
+/mods/preloaded/packages/mq.coop/**/*.bin
+/*.png
+/*.zip
+/*.exe
+/Magical Quest*/
+/The Magical Quest*/
+/disc.cfg
+/README.txt
+/SOURCE_REVISIONS

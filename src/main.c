@@ -55,7 +55,107 @@ static void MickeyPrepareFrame(
     *frame_w = 256;
     *frame_h = 224;
 }
+/* Dev aid: MQ_FREEZE_TIMER=1 pins the in-game clock (see MickeyBeforeRunFrame). */
+#include <stdlib.h>
+
+/* $01:88B8 counts the level clock ($035D-$035F, three decimal digits) down
+ * one second each time the sub-counter $0360 (reloaded with $40) reaches
+ * zero. Holding $0360 at $40 before each frame stops the clock wherever it
+ * stands, in every level. */
+int  MickeyCoopEnabled(void);   /* src/coop.c */
+void MickeyCheatsBeforeFrame(void);                                  /* src/cheats.c */
+int  MickeyCheatsOpen(void);
+void MickeyCheatsDraw(uint8_t *dst, size_t pitch, int fw, int fh);
+void MickeyCheatsOnRomLoaded(const uint8_t *rom, size_t size);
+void MickeyCoopHudFrame(void);
+static void MickeyBeforeRunFrame(void)
+{
+    static int freeze = -1;
+    if (freeze < 0) {
+        const char *v = getenv("MQ_FREEZE_TIMER");
+        freeze = v ? v[0] == '1' : 0;
+    }
+    /* Co-op has no level clock: hold it, and the HUD hides it. */
+    if (freeze || MickeyCoopEnabled()) g_ram[0x0360] = 0x40;
+    MickeyCoopHudFrame();
+    MickeyCheatsBeforeFrame();
+}
+
+/* Dev aid: MQ_START_LEVEL="<world>:<area>[:1p|2p][:<costume>]" boots straight
+ * into a level, skipping the Capcom/Disney logos, title and story intro.
+ *
+ * Reset starts task id $00, whose entry ($0E:FE00 -> $01:8000) does hardware
+ * and graphics init, then the logos/title. The attract-mode demo (inside that
+ * same task, $01:80B9) sets world $02AB, area $02AC, costume $02B3 and owned
+ * costumes $02C0-$02C3, then JMPs to $01:814B (new-game init, then level
+ * start at $01:8345). We patch the in-memory ROM -- after the digest check,
+ * before SnesInit copies it -- so the task jumps from the end of init
+ * ($01:804B) to a stub in the $FF padding at $06:E120 that does the same
+ * setup as a real (non-demo) game. world/area are 0-based. */
+#include <string.h>
+#include <stdio.h>
+void MickeyCoopOnRomLoaded(uint8_t *rom, size_t size);   /* src/coop.c */
+void MickeyCoinsOnRomLoaded(uint8_t *rom, size_t size);  /* src/coins.c */
+static void MickeyOnRomLoaded(const uint8_t *rom_const, size_t size)
+{
+    MickeyCoopOnRomLoaded((uint8_t *)rom_const, size);
+    MickeyCoinsOnRomLoaded((uint8_t *)rom_const, size);
+    MickeyCheatsOnRomLoaded(rom_const, size);
+    const char *spec = getenv("MQ_START_LEVEL");
+    if (!spec || !*spec || size < 0x40000) return;
+    int world = 0, area = 0, costume = 0, two_p = 1;
+    char mode[4] = "2p";
+    int n = sscanf(spec, "%d:%d:%3[^:]:%d", &world, &area, mode, &costume);
+    if (n < 2) { fprintf(stderr, "MQ_START_LEVEL: expected world:area\n"); return; }
+    if (n >= 3) two_p = strcmp(mode, "1p") != 0;
+    uint8_t *rom = (uint8_t *)rom_const;   /* host's private copy, pre-SnesInit */
+    const size_t stub_at = 0x06 * 0x8000 + (0xE120 - 0x8000);
+    const size_t hook_at = 0x01 * 0x8000 + (0x804B - 0x8000);
+    for (int i = 0; i < 64; i++)
+        if (rom[stub_at + i] != 0xFF) { fprintf(stderr, "MQ_START_LEVEL: stub space in use\n"); return; }
+    const uint8_t stub[] = {
+        0xE2, 0x30,                         /* SEP #$30                       */
+        0xA9, (uint8_t)two_p, 0x8D, 0x88, 0x02, /* LDA #2p   : STA $0288 2P mode  */
+        0x9C, 0x89, 0x02,                   /* STZ $0289  P1 starts           */
+        0x9C, 0x8A, 0x02,                   /* STZ $028A  not a demo          */
+        0xA9, (uint8_t)world, 0x8D, 0xAB, 0x02, /* STA $02AB  world               */
+        0xA9, (uint8_t)area, 0x8D, 0xAC, 0x02,  /* STA $02AC  area                */
+        0xA9, (uint8_t)costume, 0x8D, 0xB3, 0x02, /* STA $02B3 costume            */
+        0xA9, 0x01, 0x8D, 0xC0, 0x02,       /* $02C0 = 1  normal outfit owned */
+        0x9C, 0x73, 0x03,                   /* STZ $0373                      */
+        0x5C, 0x4B, 0x81, 0x01,             /* JML $01:814B  init + level     */
+    };
+    memcpy(rom + stub_at, stub, sizeof stub);
+    if (costume >= 1 && costume <= 3) {     /* own the chosen costume too */
+        /* insert "LDA #1 : STA $02C0+c" by reusing the $02C0 store slot */
+        rom[stub_at + 31] = (uint8_t)(0xC0 + costume);
+    }
+    const uint8_t hook[] = { 0x5C, 0x20, 0xE1, 0x06 }; /* JML $06:E120 */
+    memcpy(rom + hook_at, hook, sizeof hook);
+    fprintf(stderr, "MQ_START_LEVEL: world %d area %d %s costume %d\n",
+            world, area, two_p ? "2P" : "1P", costume);
+}
+
+int MickeyCoopSkinActive(void);                                   /* src/coop_skin.c */
+int MickeyDevShotEnabled(void);
+void MickeyDevShot(const uint8_t *dst, size_t pitch, int fw, int fh);
+int MickeyCoopDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field, int fw, int fh, double alpha);
+static int MickeyDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field, int fw, int fh, double alpha)
+{
+    int open = MickeyCheatsOpen();
+    int shot = MickeyDevShotEnabled();
+    if (!MickeyCoopSkinActive() && !open && !shot) return 0;   /* host copies the PPU frame */
+    if (MickeyCoopSkinActive()) MickeyCoopDrawFrame(dst, pitch, field, fw, fh, alpha);
+    else for (int y = 0; y < fh; y++) memcpy(dst + (size_t)y * pitch, field + (size_t)y * fw * 4, (size_t)fw * 4);
+    MickeyCheatsDraw(dst, pitch, fw, fh);
+    MickeyDevShot(dst, pitch, fw, fh);
+    return 1;
+}
+
 static const SnesDesktopHostGame kGameHost = {
+    .draw_frame           = MickeyDrawFrame,
+    .before_run_frame     = MickeyBeforeRunFrame,
+    .on_rom_loaded        = MickeyOnRomLoaded,
     .display_name        = "Magical Quest Starring Mickey Mouse, The",
     .window_title        = "Magical Quest Starring Mickey Mouse, The",
     .region              = SNESRECOMP_ROM_REGION,

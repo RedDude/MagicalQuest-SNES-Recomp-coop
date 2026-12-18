@@ -39,10 +39,21 @@ include(${SNESRECOMP_ROOT}/runner/runner.cmake)
 add_executable(MagicalQuestStarringMickeyMouseTheSNESRecomp
     ${SNESRECOMP_RUNNER_SOURCES}
     src/main.c
+    src/coop.c
+    src/coins.c
+    src/cheats.c
+    src/coop_skin.c
     src/host_contract.c
     src/game_rtl.c
     src/gen_stubs.c
 )
+
+if(WIN32)
+    enable_language(RC)
+    target_sources(MagicalQuestStarringMickeyMouseTheSNESRecomp PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/icon.rc"
+    )
+endif()
 
 # ROM identity. rom_identity.txt is the one place the digests live: the build
 # turns it into snesrecomp_rom_identity.h (SNESRECOMP_ROM_EXPECTED_SHA256 and

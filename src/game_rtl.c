@@ -35,6 +35,7 @@
 #include "game_rtl.h"
 
 #include "beam_frame_driver.h"
+#include "common_rtl.h"
 
 void GameRunOneFrame(void)
 {
@@ -55,6 +56,25 @@ void GameSessionReset(void)
     snes_beam_frame_driver_reset();
 }
 
+static void GameStateSaveExtra(struct SaveLoadInfo *sli)
+{
+    /* Host-side execution position: the driver's resume PC/WAI halt, then
+     * the framework's execution residue (CPU registers, interpreter bridge
+     * resume PC, APU/PPU/DMA residue). Without these a load resumes the live
+     * session's code against the loaded RAM and the game hangs. */
+    (void)snes_beam_frame_driver_saveload(sli, false);
+    RtlSaveExecutionState(sli);
+}
+
+static void GameStateLoadExtra(struct SaveLoadInfo *sli, uint32_t version)
+{
+    (void)version;
+    if (!snes_beam_frame_driver_saveload(sli, true))
+        return;
+    if (RtlLoadExecutionState(sli))
+        RtlApplyExecutionState();
+}
+
 const RtlGameInfo kGameInfo = {
     .title = "magicalqueststarringmickeymousethe",
     .initialize = NULL,
@@ -62,4 +82,6 @@ const RtlGameInfo kGameInfo = {
     .draw_ppu_frame = &GameDrawPpuFrame,
     .save_name_prefix = "save",
     .session_reset = &GameSessionReset,
+    .state_save_extra = &GameStateSaveExtra,
+    .state_load_extra = &GameStateLoadExtra,
 };

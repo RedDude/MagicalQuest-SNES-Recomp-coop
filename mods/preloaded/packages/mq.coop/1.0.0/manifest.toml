@@ -1,0 +1,38 @@
+format_version = 1
+id = "mq.coop"
+version = "1.0.0"
+name = "Co-op"
+author = "Magical Quest Recomp"
+description = "Two players on screen at the same time, with Minnie as player 2."
+resolver = "declarative"
+save_compatibility = "shared"
+
+[[target]]
+game_id = "magicalqueststarringmickeymousethe-usa"
+rom_sha256 = "b6778fd2ba0dbe967c1a2c015e1ba89ec8c3b151757cdc7019baf17792b5aff9"
+
+[[feature]]
+id = "coop"
+name = "Simultaneous co-op"
+description = "Player 2 joins on the second controller. Also removes the coin limit and the level clock."
+group = "Gameplay"
+default_enabled = true
+
+[[plugin]]
+feature = "coop"
+id = "mq.coop"
+
+[[option]]
+feature = "coop"
+id = "skin"
+label = "Player 2 look"
+type = "choice"
+default = "minnie"
+
+[[option.choice]]
+value = "minnie"
+label = "Minnie"
+
+[[option.choice]]
+value = "none"
+label = "Mickey (game sprites)"
