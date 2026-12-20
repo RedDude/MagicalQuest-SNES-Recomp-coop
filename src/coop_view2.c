@@ -89,6 +89,7 @@ static int s_spr2_d[2][2];                  /* camera difference (P2 - P1) each 
 static int s_spr2_pend[2];
 static int s_spr2_sx[2], s_spr2_sxp;         /* P2's x in her view each build used */
 static int s_spr2_c[2][2], s_spr2_cp[2];    /* P2's screen origin ($1DB5/$1DB9) each build used */
+int MickeyCoopV2NextBuf(void) { return s_spr2_cur ^ 1; }
 void on_build_done(CpuState *c, uint32_t pc)
 {
     (void)c; (void)pc;
@@ -262,10 +263,16 @@ void MickeyCoopView2Render(void)
         g_ppu->oam[sl * 2] = (uint16_t)((nx & 0xFF) | (ny & 0xFF) << 8);
         *hi = (uint8_t)((*hi & ~(1 << sh)) | ((nx >> 8) & 1) << sh);
     }
-    static PpuExtraObject xo[64];
-    size_t nxo = g_ppu->extraObjectCount < 64 ? g_ppu->extraObjectCount : 64;
-    for (size_t i = 0; i < nxo; i++) {
-        xo[i] = g_ppu->extraObjects[i];
+    /* virtual-block sprites (coop_vblk.c): this view's own build's, else
+     * P1's moved like the rest */
+    static PpuExtraObject xo[64 + 96];
+    const PpuExtraObject *vb2;
+    size_t nvb2 = s_spr2_n[prev] ? MickeyCoopVblkView2(&vb2) : 0;
+    size_t nxo = 0;
+    for (size_t j = 0; j < g_ppu->extraObjectCount && nxo < 64; j++) {
+        if (s_spr2_n[prev] && (MickeyCoopVblkIsView1(&g_ppu->extraObjects[j]) || MickeyCoopFxIsView1(&g_ppu->extraObjects[j]))) continue;
+        size_t i = nxo++;
+        xo[i] = g_ppu->extraObjects[j];
         int scx, scy;
         if (s_spr2_n[prev] && MickeyCoopSkinP2Cam(&xo[i], &scx, &scy)) {
             /* P2's body: from the camera it was latched with to the one
@@ -274,6 +281,12 @@ void MickeyCoopView2Render(void)
             xo[i].y += (int16_t)(scy - s_spr2_c[prev][1]);
         } else if (!MickeyCoopSkinIsHud(&xo[i])) { xo[i].x -= dx; xo[i].y -= dy; }
         else xo[i].y = -1000;                         /* the HUD faces: not in this view */
+    }
+    for (size_t i = 0; i < nvb2 && nxo < 64 + 96; i++) xo[nxo++] = vb2[i];
+    if (s_spr2_n[prev]) {                         /* her costume effects in this view's build */
+        const PpuExtraObject *fx2;
+        size_t nfx2 = MickeyCoopFxView2(prev, &fx2);
+        for (size_t i = 0; i < nfx2 && nxo < 64 + 96; i++) xo[nxo++] = fx2[i];
     }
     g_ppu->extraObjects = nxo ? xo : NULL;
     g_ppu->extraObjectCount = nxo;

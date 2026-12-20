@@ -134,6 +134,9 @@ static void cam_rooms(int *px, int *py, int e)
     *px = x; *py = y;
 }
 
+/* The same for the game's camera (P1's, or the one view): widescreen.c */
+void MickeyCamRooms(int *cx, int *cy, int e) { cam_rooms(cx, cy, e); }
+
 void cam2_pos(int *cx, int *cy)
 {
     /* rec_of: during an object's turn that sees P2 (or P2's own pass) her
@@ -303,7 +306,19 @@ void on_spawn_fail(CpuState *c, uint32_t pc)
 
 /* $02:F1B0, a level's spawn set-up: P2's spawner starts over. */
 void on_spawn_reset(CpuState *c, uint32_t pc) { (void)c; (void)pc; s_sp2_valid = 0; s_sp2_retry = 0; }
-void MickeyCoopOnStateLoaded(void) { s_sp2_valid = 0; }
+/* A state saved when the co-op block was at $7F:F800 (coop_internal.h
+ * CO_BASE): moved to its place, and the game's type table entries it sat on
+ * ($7F:F700 + type * 2, types $80-$FF) cleared, unallocated. A 2P state has
+ * CO_ACTIVE = 1 there; the table only holds base words ($xx00/$40/$80/$C0). */
+static void move_old_block(void)
+{
+    if (!s_coop_on || g_ram[CO_OLD_BASE] != 1) return;
+    for (int i = 0; i < 0x100; i++) if (g_ram[CO_BASE + i]) return;
+    memcpy(g_ram + CO_BASE, g_ram + CO_OLD_BASE, 0x100);
+    memset(g_ram + CO_OLD_BASE, 0, 0x100);
+    fprintf(stderr, "coop: state from an older build, co-op block moved from $7F:F800 to $7F:EE00\n");
+}
+void MickeyCoopOnStateLoaded(void) { move_old_block(); s_sp2_valid = 0; vblk_state_loaded(); }
 
 /* $03:9213 (D = object, X = class pair offset): in range of P2's camera too.
  * Out of range = carry set; $03:9210 is the stock in-range exit. */
@@ -494,8 +509,19 @@ void on_screen_clamp(CpuState *cpu, uint32_t pc)
         if (lock_pending() && hi > cam + 240 + e) hi = cam + 240 + e;   /* not ahead of P1's screen */
         uint32_t a = (uint32_t)cpu->D + 0x0C;
         int x = rd16(a);
-        if (x < lo) wr16(a, (uint16_t)lo);
-        else if (x > hi) wr16(a, (uint16_t)hi);
+        if (x < lo) x = lo;
+        else if (x > hi) x = hi;
+        /* nor into a page the level lacks (save0: 1-2's lower right, x >= $600
+         * below y $100): stock, the camera never shows one and the screen's
+         * edge holds the player out; here she has no such edge. Held at the
+         * side of the page she is on. */
+        int y = rd16((uint32_t)cpu->D + 0x0F) - 8;
+        if (page_missing(x, y)) {
+            int p = x & ~0xFF;
+            if (!page_missing(p - 1, y)) x = p - 8;
+            else if (!page_missing(p + 0x100, y)) x = p + 0x100 + 8;
+        }
+        wr16(a, (uint16_t)x);
         redirect(0x01E51D);
         return;
     }

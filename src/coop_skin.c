@@ -606,8 +606,18 @@ static int build_air(PpuExtraObject *o, int idx)
 }
 
 #define FX_EXTRA 64
-static PpuExtraObject s_all[7 + FX_EXTRA];
+#define VB_EXTRA 96
+static PpuExtraObject s_all[7 + FX_EXTRA + VB_EXTRA];
 static const PpuExtraObject *s_fxo; static size_t s_fxn;
+static const PpuExtraObject *s_vbo; static size_t s_vbn;
+static void build_objects(void);
+
+/* Virtual-block sprites (coop_vblk.c), at the NMI. */
+void MickeyCoopVblkObjects(const PpuExtraObject *o, size_t n)
+{
+    s_vbo = o; s_vbn = n > VB_EXTRA ? VB_EXTRA : n;
+    build_objects();
+}
 
 /* P2's costume effects (coop.c on_build_end): sprites redrawn from her tiles. */
 void MickeyCoopFxObjects(const PpuExtraObject *o, size_t n)
@@ -625,5 +635,6 @@ static void build_objects(void)
     if (build_map(&s_all[n])) n++;
     for (int i = 0; i < 2; i++) if (build_air(&s_all[n], i)) n++;
     for (size_t i = 0; s_fxo && i < s_fxn; i++) s_all[n++] = s_fxo[i];
+    for (size_t i = 0; s_vbo && i < s_vbn; i++) s_all[n++] = s_vbo[i];
     if (g_ppu) PpuSetExtraObjects(g_ppu, n ? s_all : NULL, n);
 }

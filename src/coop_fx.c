@@ -54,30 +54,39 @@ void fx_capture(const uint8_t *rom, size_t size)
  * differs, are hidden and drawn as PPU extra objects from her costume's
  * tiles and palette (captured from the ROM), in the same OAM slot. */
 
-static struct { uint16_t x0, x1; uint8_t costume; } s_fx_seg[FX_SEGS];
-static int s_fx_nseg, s_fx_shown;
+typedef struct { uint16_t x0, x1; uint8_t costume; } FxSeg;
+/* [0] P1's view (the stock build), [1] P2's view in split screen (the build
+ * coop_view2.c runs again from her camera: its own buffer, so its own
+ * segments and objects; without them her shots showed P1's costume tiles) */
+static FxSeg s_fx_seg[2][FX_SEGS];
+static int s_fx_nseg[2], s_fx_shown;
 static uint16_t s_fx_d, s_fx_x;
 static PpuExtraObject s_fx_obj[FX_MAX];
 static uint16_t s_fx_px[FX_MAX][32 * 32];
+/* P2's view: double-buffered like its sprite copy (coop_view2.c s_spr2) */
+static PpuExtraObject s_fx2_obj[2][FX_MAX];
+static uint16_t s_fx2_px[2][FX_MAX][32 * 32];
+static int s_fx2_n[2];
 
 int s_build2;                   /* 1 while the sprite build runs again for P2's view */
-void on_build_start(CpuState *c, uint32_t pc) { (void)c; (void)pc; if (!s_build2) s_fx_nseg = 0; }
+void on_build_start(CpuState *c, uint32_t pc) { (void)c; (void)pc; vblk_build_start(s_build2 != 0); s_fx_nseg[s_build2 != 0] = 0; }
 /* Sprites [x0, x1) of the buffer belong to P2: redraw them with her costume. */
 static void fx_add_seg(uint16_t x0, uint16_t x1)
 {
+    int v = s_build2 != 0;
     int mine = g_ram[CO_PSTATE + 4] & 3, p1 = g_ram[PSTATE + 4] & 3;
-    if (!mine || mine == p1 || s_fx_nseg >= FX_SEGS) return;
-    s_fx_seg[s_fx_nseg].x0 = x0;
-    s_fx_seg[s_fx_nseg].x1 = x1;
-    s_fx_seg[s_fx_nseg].costume = (uint8_t)mine;
-    s_fx_nseg++;
+    if (!mine || mine == p1 || s_fx_nseg[v] >= FX_SEGS) return;
+    s_fx_seg[v][s_fx_nseg[v]].x0 = x0;
+    s_fx_seg[v][s_fx_nseg[v]].x1 = x1;
+    s_fx_seg[v][s_fx_nseg[v]].costume = (uint8_t)mine;
+    s_fx_nseg[v]++;
 }
 void on_obj_draw(CpuState *c, uint32_t pc) { (void)pc; s_fx_d = c->D; s_fx_x = c->X; }
 void on_obj_drawn(CpuState *c, uint32_t pc)
 {
     (void)pc;
-    if (s_build2) return;
-    if (!s_coop_on || !s_fx_ok || !g_ram[CO_ACTIVE] || s_fx_nseg >= FX_SEGS) return;
+    vblk_obj_drawn(s_build2 != 0, s_fx_d, s_fx_x, (uint16_t)c->X);
+    if (!s_coop_on || !s_fx_ok || !g_ram[CO_ACTIVE]) return;
     uint16_t d = s_fx_d;
     if (d < 0x04E0 || d >= 0x0E90 || (d - 0x0490) % 0x50 || c->X <= s_fx_x) return;
     if (!owner_p2((d - 0x0490) / 0x50)) return;
@@ -113,17 +122,16 @@ static uint16_t fx_word(int c, unsigned a)
     return g_ppu ? g_ppu->vram[a] : 0;
 }
 
-void on_build_end(CpuState *cpu, uint32_t pc)
+/* Redraw the P2 segments of the sprite buffer into obj/pxs; hides the
+ * game's sprites. Returns the count. */
+static int fx_render(const FxSeg *seg, int nseg, PpuExtraObject *obj, uint16_t (*pxs)[32 * 32])
 {
-    (void)cpu; (void)pc;
-    if (s_build2) return;
     static const uint8_t sizes[8][2] = { {8,16},{8,32},{8,64},{16,32},{16,64},{32,64},{16,32},{16,32} };
     int n = 0;
-    if (!g_ppu) { s_fx_nseg = 0; return; }
     unsigned base = (unsigned)(g_ppu->obsel & 7) << 13;
-    for (int k = 0; k < s_fx_nseg; k++) {
-        int c = s_fx_seg[k].costume;
-        for (unsigned x = s_fx_seg[k].x0; x < s_fx_seg[k].x1 && x < 0x200 && n < FX_MAX; x += 4) {
+    for (int k = 0; k < nseg; k++) {
+        int c = seg[k].costume;
+        for (unsigned x = seg[k].x0; x < seg[k].x1 && x < 0x200 && n < FX_MAX; x += 4) {
             uint8_t *o = g_ram + OAM_BUF + x;
             unsigned i = x >> 2, tile = o[2], attr = o[3];
             if (o[1] >= 224 || (attr & 1) || ((attr >> 1) & 7) != 1 || tile < 0x20 || tile >= 0x60) continue;
@@ -132,7 +140,7 @@ void on_build_end(CpuState *cpu, uint32_t pc)
             int sx = o[0] | ((hi & 1) << 8);
             if (sx >= 256) sx -= 512;
             int hf = attr & 0x40, vf = attr & 0x80;
-            uint16_t *px = s_fx_px[n];
+            uint16_t *px = pxs[n];
             for (int y = 0; y < sz; y++)
                 for (int xx = 0; xx < sz; xx++) {
                     int u = hf ? sz - 1 - xx : xx, v = vf ? sz - 1 - y : y;
@@ -144,7 +152,7 @@ void on_build_end(CpuState *cpu, uint32_t pc)
                     int ci = ((w0 >> b) & 1) | ((w0 >> (b + 8)) & 1) << 1 | ((w1 >> b) & 1) << 2 | ((w1 >> (b + 8)) & 1) << 3;
                     px[y * sz + xx] = ci ? (uint16_t)(0x8000 | (s_fx_pal[c][ci] & 0x7FFF)) : 0;
                 }
-            PpuExtraObject *e = &s_fx_obj[n++];
+            PpuExtraObject *e = &obj[n++];
             memset(e, 0, sizeof *e);
             e->x = sx; e->y = o[1];
             e->width = e->height = e->stride = (uint16_t)sz;
@@ -154,10 +162,30 @@ void on_build_end(CpuState *cpu, uint32_t pc)
             o[1] = 0xE0;                       /* hide the game's sprite */
         }
     }
-    s_fx_nseg = 0;
+    return n;
+}
+
+void on_build_end(CpuState *cpu, uint32_t pc)
+{
+    (void)cpu; (void)pc;
+    vblk_build_end(s_build2 != 0);
+    if (s_build2) {
+        int k = MickeyCoopV2NextBuf();       /* the copy on_build_done is about to fill */
+        s_fx2_n[k] = g_ppu ? fx_render(s_fx_seg[1], s_fx_nseg[1], s_fx2_obj[k], s_fx2_px[k]) : 0;
+        s_fx_nseg[1] = 0;
+        return;
+    }
+    int n = g_ppu ? fx_render(s_fx_seg[0], s_fx_nseg[0], s_fx_obj, s_fx_px) : 0;
+    s_fx_nseg[0] = 0;
     if (n || s_fx_shown) MickeyCoopFxObjects(n ? s_fx_obj : NULL, (size_t)n);
     s_fx_shown = n;
 }
+
+int MickeyCoopFxIsView1(const PpuExtraObject *o)
+{
+    return o->pixels >= s_fx_px[0] && o->pixels < s_fx_px[0] + FX_MAX * 32 * 32;
+}
+size_t MickeyCoopFxView2(int k, const PpuExtraObject **o) { *o = s_fx2_obj[k & 1]; return (size_t)s_fx2_n[k & 1]; }
 
 /* Drop the player-tile uploads ($6000-$61FF, P1's) queued since count c0
  * while P2's context was in. 0 = the queue looks broken. */

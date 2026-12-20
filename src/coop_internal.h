@@ -10,7 +10,7 @@
  *   coop_view2.c    P2's view (the field drawn a second time)
  *   coop_slots.c    object-loop turns, camera in/out, bump
  *   coop_hud.c      per-player HUD
- * State is in WRAM ($7F:F800 and $7F:F200, see the CO_* macros) so snapshots carry it. */
+ * State is in WRAM ($7F:EE00 and $7F:F200, see the CO_* macros) so snapshots carry it. */
 
 #include <stdint.h>
 #include <stdio.h>
@@ -36,7 +36,14 @@
 enum { FP_BUILD2, FP_SPAWN2, FP_P2, FP_N };
 #define REC        0x0490u
 #define REC_LEN    0x50u
-#define CO_BASE    0x1F800u            /* g_ram index of $7F:F800 */
+/* $7F:EE00-$EEFF: no code reaches it (the BG buffers of $00:84C8 end at
+ * $7F:EBFF). Not $7F:F800: that is the upper half of the game's per-type
+ * VRAM base table $7F:F700 + type * 2 (types $80-$FF, $02:F621): the
+ * stage boss (type $88) wrote $8FC0 over the P2 record ($7F:F810), and
+ * P1's coroutine, swapped back from it, ran off into RAM (save2). Old
+ * save states are moved over on load (MickeyCoopOnStateLoaded). */
+#define CO_BASE    0x1EE00u            /* g_ram index of $7F:EE00 */
+#define CO_OLD_BASE 0x1F800u           /* $7F:F800, before: save states only */
 #define CO_ACTIVE  (CO_BASE + 0x00)    /* 1 = P2 record valid */
 #define CO_REC     (CO_BASE + 0x10)    /* P2 slot-0 record, $50 bytes */
 #define CO_PAD     (CO_BASE + 0x60)    /* saved $02D0-$02D9 */
@@ -136,6 +143,7 @@ enum { PH_ALIVE, PH_DYING, PH_WAIT, PH_BALLOON, PH_OUT, PH_FINAL };
 #define CO_ESWAP    (CO_BASE + 0x0D)       /* 1 = P2 swapped in for an enemy's touch test */
 #define CO_FALL     (CO_BASE + 0x0E)       /* extra fall frames, safety cap */
 #define CO_CAM      (CO_BASE + 0x6A)       /* saved $049C/$049F, +4 = valid */
+#define CO_SAFE     (CO_BASE + 0xF2)       /* last firm ground of a living player: x, y words, +4 = valid */
 #define INVULN      0x033Fu
 #define LIVES       0x0372u
 #define PARK_PC      0x06E1A0u
@@ -322,6 +330,19 @@ extern int s_hud_mirror;
 /* ---- shared functions ---- */
 int MickeyWsExtra(void);
 void MickeyCoopFxObjects(const PpuExtraObject *o, size_t n);
+/* coop_vblk.c: virtual sprite VRAM blocks (split screen) */
+void MickeyCoopVblkObjects(const PpuExtraObject *o, size_t n);
+int MickeyCoopVblkIsView1(const PpuExtraObject *o);
+/* coop_fx.c: P2's costume effects per view; coop_view2.c: buffer the next view-2 build fills */
+int MickeyCoopFxIsView1(const PpuExtraObject *o);
+size_t MickeyCoopFxView2(int k, const PpuExtraObject **o);
+int MickeyCoopV2NextBuf(void);
+size_t MickeyCoopVblkView2(const PpuExtraObject **o);
+void vblk_install(const uint8_t *rom, size_t size);
+void vblk_state_loaded(void);
+void vblk_build_start(int view);
+void vblk_obj_drawn(int view, uint16_t d, uint16_t x0, uint16_t x1);
+void vblk_build_end(int view);
 int MickeyCoopSkinP2Cam(const PpuExtraObject *o, int *cx, int *cy);
 int MickeyWsBoss(void);
 void MickeyWsCamSnap(void);
@@ -427,6 +448,7 @@ void on_offscreen(CpuState *c, uint32_t pc);
 void on_blk_queue(CpuState *c, uint32_t pc);
 void on_slot_start(CpuState *cpu, uint32_t pc24);
 void on_slot_end(CpuState *cpu, uint32_t pc24);
+void on_ride_cut(CpuState *cpu, uint32_t pc24);
 void on_cam_in(CpuState *c, uint32_t pc);
 void on_bump(CpuState *c, uint32_t pc);
 void on_cam_out(CpuState *c, uint32_t pc);

@@ -1,6 +1,6 @@
 /* Uncapped coins. The game keeps coins as three decimal digits at
  * $02A8-$02AA (hundreds, tens, ones) and stops at 999. This adds a high part
- * (thousands, 0-99) at $7F:F8F0, so the count goes to 99,999, and draws it in
+ * (thousands, 0-99) at $7F:EEF0, so the count goes to 99,999, and draws it in
  * the two free HUD cells left of the coin digits.
  *
  * Coin code (all bank 02 unless noted, found by the 999 compares):
@@ -24,8 +24,8 @@
 #include "snes/interp_bridge.h"
 
 #define COINS      0x02A8u
-#define HIGH       0x1F8F0u            /* $7F:F8F0 thousands, 0-99 */
-#define HIGH_OTHER 0x1F8F1u            /* the other player's, alternating 2P */
+#define HIGH       0x1EEF0u            /* $7F:EEF0 thousands, 0-99 (coop.c CO_BASE + $F0) */
+#define HIGH_OTHER 0x1EEF1u            /* the other player's, alternating 2P */
 #define HUD_COIN   0xD8D0u             /* $7E:D8D0, 5 cells of 2 bytes */
 #define MAX_HIGH   99
 #define STUB_SEC   0x06E190u           /* SEP #$20 : SEC : RTL */

@@ -103,8 +103,12 @@ static void on_slot_end_body(CpuState *cpu, uint32_t pc24)
     }
     if (cpu->D == 0x0E40 && s_coop_on) {
         static int run2;
+        static uint8_t q2;
         if (run2) {                         /* P2's hook had its turn: swap back */
             run2 = 0;
+            /* her hook queues her body frames too (throw / pull poses), at
+             * P1's player tiles ($6000-$61FF): Mickey garbled (save2) */
+            gfxq_drop_player(q2);
             memcpy(g_ram + 0x02D0, g_ram + CO_EPAD, 10);
             swap_p2_context();
             return;
@@ -113,6 +117,7 @@ static void on_slot_end_body(CpuState *cpu, uint32_t pc24)
             swap_p2_context();
             memcpy(g_ram + CO_EPAD, g_ram + 0x02D0, 10);
             select_pad2();
+            q2 = g_ram[GFXQ];
             run2 = 1;
             interp_bridge_pre_opcode_redirect(0x03910F);
             return;
@@ -138,19 +143,38 @@ void on_slot_end(CpuState *cpu, uint32_t pc24)
     s_turn_p = -1;
     on_slot_end_body(cpu, pc24);
     if (!s_coop_on || used < 0 || d < 0x04E0 || d >= 0x0E90 || (d - 0x0490) % 0x50) return;
-    if (!g_ram[d] || g_ram[d + 6] != RIDE_TYPE) return;
+    if (!g_ram[d]) return;
+    /* The touch handler runs once a slot, with one player's context: a
+     * platform carries only that one and the partner falls through. Run its
+     * landing test again with the other player. {type, entry, return - 1}:
+     *   $2B  JSR $A66E from $9136 (RTS lands on $9139)
+     *   $81  JSR ($8B92,X) from $912F -> $03:8F68 JSL $02:9E26 : RTS (lands
+     *        on $9132, BRA $9139); only its landing part, $9E26-$9E6E: at
+     *        $02:9E6F on_ride_cut returns (RTL) before the platform's own
+     *        bookkeeping ($45/$47 delta, animation) runs a second time. */
+    static const uint16_t k_ride[][3] = { { RIDE_TYPE, 0xA66E, 0x9138 }, { 0x81, 0x8F68, 0x9131 } };
+    int r = -1;
+    for (int i = 0; i < (int)(sizeof k_ride / sizeof k_ride[0]); i++) if (g_ram[d + 6] == k_ride[i][0]) r = i;
+    if (r < 0) return;
     if (!g_ram[CO_ACTIVE] || g_ram[CO_INP2] || g_ram[CO_ESWAP] || g_ram[CO_EV]) return;
     int o = 1 - used;
     if (!alive(o) || dist(o ? CO_REC : REC, g_ram + d) > 0x80) return;
     if (o) swap_p2_context();
-    if (g_ram[0x04AF] & 0x80) { if (o) swap_p2_context(); return; }   /* as $03:A62F */
-    uint16_t sp = cpu->S;                  /* JSR $A66E from $9136: RTS lands on $9139 */
-    g_ram[sp] = 0x91; g_ram[(uint16_t)(sp - 1)] = 0x38;
+    if (g_ram[0x04AF] & 0x80) { if (o) swap_p2_context(); return; }   /* as $03:A62F / $02:9E33 */
+    uint16_t sp = cpu->S;
+    g_ram[sp] = (uint8_t)(k_ride[r][2] >> 8); g_ram[(uint16_t)(sp - 1)] = (uint8_t)k_ride[r][2];
     cpu->S = (uint16_t)(sp - 2);
     cpu->P |= 0x30; cpu->m_flag = cpu->x_flag = 1;   /* $A66E runs 8-bit (SEP #$30) */
     cpu->X &= 0xFF; cpu->Y &= 0xFF;
     s_ride2 = o ? 2 : 1;
-    redirect(0x03A66E);
+    redirect(0x030000u | k_ride[r][1]);
+}
+
+/* $02:9E6F: end of the $81 platform's landing test (see on_slot_end) */
+void on_ride_cut(CpuState *cpu, uint32_t pc24)
+{
+    (void)cpu; (void)pc24;
+    if (s_ride2) redirect(0x029E9Au);      /* RTL */
 }
 
 static int s_cam_hold;
@@ -161,6 +185,17 @@ void on_cam_in(CpuState *c, uint32_t pc)
     if (!s_coop_on || !g_ram[CO_ACTIVE]) return;
     memcpy(g_ram + CO_CAM + 5, g_ram + 0x1AF1, 2);  /* camera before the update */
     int a0 = alive(0), a1 = alive(1);
+    /* A stale vertical-only freeze ($1D8F set, $1D8D clear; seen in save5/7/8
+     * with the camera stuck at Y $200 and Mickey above it). The stock game
+     * freezes Y alone for a pit fall (he is below it); a living player
+     * above a Y-frozen camera never happens, so it is a leftover: let the camera follow again. */
+    if (a0 && g_ram[0x1D8F] && !g_ram[0x1D8D]) {
+        int dy = (int16_t)(rd16(REC + 0x0F) - rd16(0x1AF5));   /* feet on the screen: 0..224 */
+        if (dy < 0) {                      /* above it only */
+            fprintf(stderr, "coop: stale Y camera freeze cleared (p1 y %04X, cam y %04X)\n", rd16(REC + 0x0F), rd16(0x1AF5));
+            g_ram[0x1D8F] = 0;
+        }
+    }
     /* split, P1 falling off the screen: his half holds still until he is
      * gone, then the camera takes P2's place (on_cam_out) */
     s_cam_hold = s_split && s_in_level && a1 && !a0 && in_view(0);
@@ -188,6 +223,15 @@ void on_bump(CpuState *c, uint32_t pc)
     if (s_coop_on && !s_push) redirect(0x01EAF7);   /* the RTL after it */
 }
 
+static int stage_boss_waiting(void)
+{
+    for (int n = 1; n < 31; n++) {
+        uint32_t b = 0x490 + 0x50 * n;
+        if (g_ram[b] && g_ram[b + 6] == 0x6C) return 1;
+    }
+    return 0;
+}
+
 void on_cam_out(CpuState *c, uint32_t pc)
 {
     (void)c;
@@ -203,6 +247,19 @@ void on_cam_out(CpuState *c, uint32_t pc)
         if (x2 < old + 16 - e || x2 > old + 240 + e) {
             if ((int)rd16(0x1AF1) > old) wr16(0x1AF1, (uint16_t)old);
         }
+    }
+    /* Split, both players already on the arena's screen (camera at the
+     * level's end, $1D82) while a stage boss's controller ($6C) waits for
+     * that camera: P1's camera alone stops short of it (save3: Mickey at
+     * the half-pipe's bottom, camera $F9 < $100, boss invisible). */
+    if (s_split && s_in_level && !g_ram[0x1D8D] && stage_boss_waiting()) {
+        int e = MickeyWsExtra(), cmax = rd16(0x1D82), cam = rd16(0x1AF1), ok = cam < cmax;
+        for (int p = 0; p < 2 && ok; p++) {
+            if (!alive(p) || pl(p)[PL_PARKED]) continue;
+            int x = rd16(rec_of(p) + 0x0C);
+            if (x < cmax + 16 - e || x > cmax + 240 + e) ok = 0;
+        }
+        if (ok) wr16(0x1AF1, (uint16_t)(cam + 3 < cmax ? cam + 3 : cmax));
     }
     if (!g_ram[CO_CAM + 4]) return;
     memcpy(g_ram + REC + 0x0C, g_ram + CO_CAM, 2);
@@ -230,6 +287,13 @@ void on_cam_out(CpuState *c, uint32_t pc)
         /* Our own target (the stock follow, fed the midpoint, alternated
          * between two values and shook the screen): centre the midpoint. */
         int cam = (a + b) / 2 - 128;
+        /* A stage boss's controller (kind $6C) waits for the camera at the
+         * level's end ($03:E6B7.., cam >= $1D82). The midpoint stops short
+         * of it with both players in the arena (save3: $F9 < $100, boss
+         * invisible until someone walked right): when both fit on the
+         * arena's screen, the camera goes there. */
+        int cmax = rd16(0x1D82);
+        if (cmax >= lo && cmax <= hi && stage_boss_waiting()) cam = cmax;
         if (lo <= hi) {
             int t = cam < lo ? lo : cam > hi ? hi : cam;
             int step = t - old;

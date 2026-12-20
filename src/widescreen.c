@@ -92,6 +92,7 @@ static int ws_on(void)
 static void on_spawn_init(CpuState *cpu, uint32_t pc);
 static void on_spawn_step(CpuState *cpu, uint32_t pc);
 static void on_cam_bounds(CpuState *cpu, uint32_t pc);
+void MickeyCamRooms(int *cx, int *cy, int e);   /* coop_split.c */
 static void on_stream(CpuState *cpu, uint32_t pc);
 static void on_player_clamp(CpuState *cpu, uint32_t pc);
 int MickeyClampIndex(const CpuState *cpu);   /* coop.c */
@@ -255,6 +256,10 @@ static void fill_margins(int extra)
     for (int l = 0; l < 2; l++) {
         uint32_t layer = LAYER0 + (uint32_t)l * LAYER_SZ;
         if (!g_ram[layer + 0x4F]) continue;
+        /* a tilemap 32 tiles wide (BGnSC bit 0 clear) is a small map that
+         * repeats (clouds that drift on their own), not streamed level data:
+         * its margins are the tilemap wrapping; writing columns breaks it */
+        if (!(g_ppu->bgXsc[l] & 1)) continue;
         int n = rd16(layer + 0x28);
         if (n <= 0 || n > 32) continue;
         Tracker t;
@@ -338,6 +343,10 @@ static void on_stream(CpuState *cpu, uint32_t pc)
     for (int l = 0; l < 2; l++) {
         uint32_t layer = LAYER0 + (uint32_t)l * LAYER_SZ;
         if (!g_ram[layer + 0x4F]) continue;
+        /* a tilemap 32 tiles wide (BGnSC bit 0 clear) is a small map that
+         * repeats (clouds that drift on their own), not streamed level data:
+         * its margins are the tilemap wrapping; writing columns breaks it */
+        if (!(g_ppu->bgXsc[l] & 1)) continue;
         /* The tilemap must hold world column c at VRAM column c & 63 (the
          * PPU scrolls by the camera): the left tracker is 2 columns left of
          * where the layer has streamed to. A state saved while that was off
@@ -476,14 +485,38 @@ static void on_spawn_init(CpuState *cpu, uint32_t pc)
  * m px inside each end, or the margins show the level's unbuilt edges (1-1's
  * left side). A level narrower than the field is centred. Boss arenas
  * ($1D8D, scroll frozen) are left alone. */
+static int boss_ahead(void)
+{
+    for (int n = 1; n < 31; n++) {
+        uint32_t b = 0x490 + 0x50 * n;
+        if (g_ram[b] && g_ram[b + 6] == 0x6C) return 1;
+    }
+    return 0;
+}
+
 static void on_cam_bounds(CpuState *cpu, uint32_t pc)
 {
     (void)cpu; (void)pc;
     int m = s_extra;
     if (m <= 0 || g_ram[0x1D8D]) return;   /* not s_level: from the level's first frame */
     int cam = rd16(0x1AF1), cmax = rd16(0x1D82);
-    if (cmax >= 2 * m) { if (cam < m) cam = m; if (cam > cmax - m) cam = cmax - m; }
+    /* A stage boss's controller (kind $6C) waits for the camera to reach the
+     * level's end ($03:E453.. / $CC22: cam >= $1D82), which the margin would
+     * never allow: let the camera go all the way then. The lock closes the
+     * bars (boss_frame) and the columns past the end are blanked meanwhile. */
+    int right = boss_ahead() ? cmax : cmax - m;
+    if (cmax >= 2 * m) { if (cam < m) cam = m; if (cam > right) cam = right; }
+    else if (right == cmax) { if (cam < cmax / 2) cam = cmax / 2; }
     else cam = cmax / 2;
+    /* nor the pages the level lacks (a room's missing corner, 1-2's lower
+     * right): the margins would show them. P2's camera does the same
+     * (coop_split.c cam_rooms). */
+    int camy = rd16(0x1AF5);
+    if (s_level) MickeyCamRooms(&cam, &camy, m);   /* the title has no room table: it broke the menu */
+    if (camy != rd16(0x1AF5)) {
+        g_ram[0x1AF5] = (uint8_t)camy; g_ram[0x1AF6] = (uint8_t)(camy >> 8);
+        s_snap = 1;                            /* rows jump: rebuild them */
+    }
     if (cam == rd16(0x1AF1)) return;
     g_ram[0x1AF1] = (uint8_t)cam; g_ram[0x1AF2] = (uint8_t)(cam >> 8);
     if (g_ppu && s_rom) fill_margins(m);       /* the jump: no garbage this frame */

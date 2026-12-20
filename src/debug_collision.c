@@ -143,7 +143,7 @@ static void draw_bodies(Fb *f, int camx, int camy, int e)
     }
     /* players: hitbox globals, P2's copy at $7F:F200 */
     body(f, r16(0x17F0), r16(0x17F2), r16(0x17F4), r16(0x17F6), camx, camy, e, 0x30FF30, 1);
-    if (MickeyCoopEnabled() && MickeyCoopP2State() && g_ram[0x1F800])
+    if (MickeyCoopEnabled() && MickeyCoopP2State() && g_ram[0x1EE00])   /* coop CO_ACTIVE */
         body(f, r16(0x1F200), r16(0x1F202), r16(0x1F204), r16(0x1F206), camx, camy, e, 0xFF80FF, 1);
 }
 
@@ -223,7 +223,7 @@ void MickeyCameraDraw(uint8_t *dst, size_t pitch, int fw, int fh)
     box(&f, MX(camx - e), MY(camy), MX(camx - e + fw) - MX(camx - e) + 1, MY(camy + fh) - MY(camy) + 1, 0x40E0FF);
     if (cam2) box(&f, MX(c2x - e), MY(c2y), MX(c2x - e + fw) - MX(c2x - e) + 1, MY(c2y + fh) - MY(c2y) + 1, 0xFF80FF);
     blend(&f, MX(r16(0x17F0)) - 1, MY(r16(0x17F2)) - 1, 3, 3, 0x30FF30, 256);
-    if (MickeyCoopEnabled() && MickeyCoopP2State() && g_ram[0x1F800])
+    if (MickeyCoopEnabled() && MickeyCoopP2State() && g_ram[0x1EE00])   /* coop CO_ACTIVE */
         blend(&f, MX(r16(0x1F200)) - 1, MY(r16(0x1F202)) - 1, 3, 3, 0xFF80FF, 256);
 
     char buf[48];

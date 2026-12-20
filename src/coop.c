@@ -17,7 +17,7 @@
  *   $06:E180  PHD : SEP #$20 : LDA #1 : STA $0286 : STZ $0287 : JML $03:9109
  *             (enters the loop after its own PHD/count setup; it ends in PLD/RTL)
  *
- * State lives in WRAM so snapshots and netplay carry it: $7F:F800.
+ * State lives in WRAM so snapshots and netplay carry it: $7F:EE00.
  * Switch: the "mq.coop" mod package (mods/preloaded/packages/mq.coop), on by
  * default; MQ_COOP=0/1 overrides it for dev runs. MQ_COOP_TRACE=1 logs low-WRAM bytes the P2 pass
  * writes outside the record (globals that still need per-player handling). */
@@ -42,7 +42,7 @@
  *   $06:E180  PHD : SEP #$20 : LDA #1 : STA $0286 : STZ $0287 : JML $03:9109
  *             (enters the loop after its own PHD/count setup; it ends in PLD/RTL)
  *
- * State lives in WRAM so snapshots and netplay carry it: $7F:F800.
+ * State lives in WRAM so snapshots and netplay carry it: $7F:EE00.
  * Switch: the "mq.coop" mod package (mods/preloaded/packages/mq.coop), on by
  * default; MQ_COOP=0/1 overrides it for dev runs. MQ_COOP_TRACE=1 logs low-WRAM bytes the P2 pass
  * writes outside the record (globals that still need per-player handling). */
@@ -75,7 +75,13 @@ void swap_globals(void)
      * and owners ($194F+X / $1953+X, $02:F5EF-$F66A, freed at $03:92F6) are
      * the game's, not a player's. Swapped, an object spawned in P2's context
      * (the 1-1 wizard, when Minnie starts the cutscene) got a block in use. */
+    /* $1998 is the level's ground kind (4 = ice: floor test $02:ADAD and the
+     * slide tables; set once at the level's load, $01:B090), not a player's:
+     * kept shared, or P2 walked an ice slope with her stale copy and fell
+     * through it (save3). */
+    uint8_t ground = g_ram[0x1998];
     swap_bytes(0x1957, CO_G2 + 0x17, 0x59);
+    g_ram[0x1998] = ground;
     swap_bytes(0x0344, CO_G2 + 0x70, 1);
     swap_bytes(0x02A0, CO_G2 + 0x71, 1);         /* hit / invincible flags */
     swap_bytes(0x0386, CO_G2 + 0x73, 1);         /* "in a sequence" (INC at $01:C6FF); only the costume
@@ -261,6 +267,16 @@ static void coop_pre(CpuState *cpu, uint32_t pc24)
     { uint8_t t = g_ram[INVULN]; g_ram[INVULN] = g_ram[CO_INV2]; g_ram[CO_INV2] = t; }
     swap_lives();
     if (g_ram[CO_ACTIVE]) { swap_globals(); swap_hook(); }
+    /* $02A0 bit 7 = "taken by an event" (house, door, level exit set it with
+     * INC $0383); $01:E09A copies any non-zero $02A0 into +8 bit 7, which the
+     * touch test ($03:FADE) skips: untouchable. An event that ended in P1's
+     * context leaves P2's copy set forever (save1: Minnie invincible). With
+     * no event running it is stale. */
+    if (g_ram[CO_ACTIVE] && (g_ram[0x02A0] & 0x80) && !g_ram[CO_EV] && !g_ram[0x0383] && !g_ram[CO_DOOR2]) {
+        g_ram[0x02A0] &= 0x7F;
+        g_ram[REC + 0x08] &= 0x7F;
+        fprintf(stderr, "coop: P2's stale event flag ($02A0 bit 7) cleared\n");
+    }
     g_ram[CO_INP2] = 1;
     fp_begin(FP_P2);
     if (!g_ram[CO_ACTIVE]) g_ram[REC] = 0;  /* empty slot: loop skips it */
@@ -429,6 +445,12 @@ static void load_skin(void)
     MickeyCoopSkinLoad(dir);
 }
 
+static void dbg_lock(CpuState *c, uint32_t pc)
+{
+    fprintf(stderr, "lock: f=%u pc=%06X 2A0=%02X 8D=%u 8F=%u inp2=%u D=%04X p1 %04X,%04X p2 %04X,%04X cam %04X,%04X\n", (unsigned)snes_frame_counter, pc, g_ram[0x02A0],
+            g_ram[0x1D8D], g_ram[0x1D8F], g_ram[CO_INP2], c->D, rd16(0x049C), rd16(0x049F), rd16(CO_REC + 0x0C), rd16(CO_REC + 0x0F), rd16(0x1AF1), rd16(0x1AF5));
+}
+
 void MickeyCoopOnRomLoaded(uint8_t *rom, size_t size)
 {
     if (!coop_wanted() || size < 0x40000) return;
@@ -482,6 +504,7 @@ void MickeyCoopOnRomLoaded(uint8_t *rom, size_t size)
     interp_bridge_add_pre_opcode_hook(0x01BC01u, on_pad_select);
     interp_bridge_add_pre_opcode_hook(0x03910Fu, on_slot_start);
     interp_bridge_add_pre_opcode_hook(0x039139u, on_slot_end);
+    interp_bridge_add_pre_opcode_hook(0x029E6Fu, on_ride_cut);
     interp_bridge_add_pre_opcode_hook(DEATH_PC, on_death);
     interp_bridge_add_pre_opcode_hook(FREEZE_PC, on_freeze);
     interp_bridge_add_pre_opcode_hook(FADE_PC, on_fade);
@@ -497,6 +520,11 @@ void MickeyCoopOnRomLoaded(uint8_t *rom, size_t size)
     interp_bridge_add_pre_opcode_hook(DOOR_DONE_PC, on_door_done);
     interp_bridge_add_pre_opcode_hook(GAMEOVER_PC, on_gameover);
     interp_bridge_add_pre_opcode_hook(PIT_PC, on_pit);
+    if (getenv("MQ_DBG_LOCK")) {
+        static const uint32_t k[] = { 0x028818, 0x01E09A, 0x01EB54, 0x01ED0C, 0x01F409, 0x01C7B7, 0x018A35, 0x01D4CF, 0x018A8E, 0x01D4CC, 0x01DF41, 0x01F1A5, 0x0291EA, 0x029206, 0x02B0D4, 0x02B12C,
+                                      0x02B2C2, 0x02BACA, 0x02BB4C, 0x039527, 0x03CC37, 0x03E78E, 0x03FD61 };
+        for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) interp_bridge_add_pre_opcode_hook(k[i], dbg_lock);
+    }
     interp_bridge_add_pre_opcode_hook(BOX_ITEM_PC, on_box_item);
     interp_bridge_add_pre_opcode_hook(BODYPAL_PC, on_body_pal);
     interp_bridge_add_pre_opcode_hook(FXLOAD_PC, on_fx_load);
@@ -566,6 +594,7 @@ void MickeyCoopOnRomLoaded(uint8_t *rom, size_t size)
             s_dist_balloon = db && db[0] == '1';
             const char *vl = getenv("MQ_COOP_VLIM");
             if (vl && *vl) s_vlim = atoi(vl);
+            vblk_install(rom, size);
             fprintf(stderr, "coop: split screen on\n");
         }
     }

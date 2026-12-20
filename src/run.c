@@ -20,7 +20,7 @@
  * hands the speed back to the game's air physics for the rest of the jump.
  * The height of the jump does not change.
  *
- * Per player: in co-op $7F:F8DB (coop.c CO_INP2) is 1 during P2's turn.
+ * Per player: in co-op $7F:EEDB (coop.c CO_INP2) is 1 during P2's turn.
  *
  * Both players: gameplay reads the pad from $02D0, and in co-op src/coop.c
  * loads pad 2 there for P2's pass, so the same hook serves both.
@@ -42,7 +42,7 @@
 #define RUN_SPEED  0x0220u          /* peak seen running down the 1-1 slope */
 #define MOVE_PC    0x03910Fu        /* object loop, start of a slot turn (D = record) */
 #define REC        0x0490u          /* player record (slot 0) */
-#define IN_P2      0x1F8DBu         /* $7F:F8DB, src/coop.c CO_INP2: 1 in P2's pass */
+#define IN_P2      0x1EEDBu         /* $7F:EEDB, src/coop.c CO_INP2: 1 in P2's pass */
 
 #define END_PC     0x039139u        /* object loop, end of a slot turn */
 #define AIR_CAP    0x195Du          /* word: speed cap of the air control, $01:D01A */

@@ -272,11 +272,48 @@ void fix_turn(void)
     if (!g_ram[0x0289]) return;
     swap_bytes(0x02A8, 0xC400, 0x20);
     swap_bytes(0x0362, 0xC480, 0x16);
-    swap_bytes(0x1F8F0, 0x1F8F1, 1);
+    swap_bytes(CO_BASE + 0xF0, CO_BASE + 0xF1, 1);   /* coins.c HIGH / HIGH_OTHER */
     g_ram[0x0289] = 0;
     fprintf(stderr, "coop: undid an alternating-2P swap\n");
 }
 void on_gameover(CpuState *c, uint32_t pc) { (void)c; (void)pc; if (s_coop_on) redirect(0x009BB2); }
+
+/* Tile attribute at a world point, as the game's point test $01:9E89
+ * (see debug_collision.c): 0 = air, bit 6 = a thin ledge one can rise
+ * through, anything else solid (blocks $01/$02, slopes $05/$06/$0A ...). */
+static int tile_solid(int x, int y)
+{
+    if (x < 0 || y < 0) return 0;
+    unsigned bi = (unsigned)((((y >> 8) + 1) << 5) & 0x1E0) | (unsigned)((((x >> 8) + 1) << 1) & 0x1E);
+    uint16_t blk = rd16(0x1FC00u + bi);
+    if (blk & 0x8000) blk = 0;
+    uint16_t off = (uint16_t)(((y << 1) & 0x1E0) | ((x >> 3) & 0x1E));
+    uint16_t mt = rd16(0x10000u + (uint16_t)(blk + off));
+    uint8_t a = g_ram[0xC800u + (mt >> 3)];
+    return a && !(a & 0x40);
+}
+/* The balloon with the player under it: x centre, y the feet, ~16 x 40 px */
+static int balloon_hits(int x, int y)
+{
+    static const signed char k[][2] = { { -7, -1 }, { 6, -1 }, { -7, -20 }, { 6, -20 }, { -7, -39 }, { 6, -39 }, { 0, -30 } };
+    for (int i = 0; i < 7; i++) if (tile_solid(x + k[i][0], y + k[i][1])) return 1;
+    return 0;
+}
+/* Nearest free spot on the screen: up first, then out to each side. */
+static void balloon_free_spot(int *px, int *py, int camx, int camy)
+{
+    int e = MickeyWsExtra();
+    int lx = camx + 32 - e, hx = camx + 224 + e, ly = camy + 56, hy = camy + 200;
+    for (int dx = 0; dx <= 256 + 2 * e; dx += 8)
+        for (int s = 0; s < (dx ? 2 : 1); s++) {
+            int x = *px + (s ? -dx : dx);
+            if (x < lx || x > hx) continue;
+            for (int y = *py; y >= ly; y -= 8) {
+                if (y > hy) continue;
+                if (!balloon_hits(x, y)) { *px = x; *py = y; return; }
+            }
+        }
+}
 
 /* Parked coroutine, once per pass of its player. */
 void on_parked(CpuState *cpu, uint32_t pc24)
@@ -326,10 +363,31 @@ void on_parked(CpuState *cpu, uint32_t pc24)
         if (t > 1) { wr16(CO_PL(p) + PL_TIMER, (uint16_t)(t - 1)); return; }
         /* Come back as a balloon near the top, above the partner. */
         int bx = alive(o) ? rd16(orec + 0x0C) : camx + 128;
+        if (!alive(o) && g_ram[CO_SAFE + 4]) {
+            /* Nobody alive: the camera stays where the last one left it (the
+             * camera routine $01:C4C9 is off). Off the last firm ground's
+             * screen, take the camera back there, like a split snap. */
+            int sx = rd16(CO_SAFE), sy = rd16(CO_SAFE + 2);
+            bx = sx;
+            if (sx < camx || sx > camx + 256 || sy < camy + 96 || sy > camy + 208) {
+                int cx = sx - 128, cy = sy - 0x90;
+                int mx = rd16(0x1D82), my = rd16(0x1D84);
+                if (cx > mx) cx = mx;
+                if (cy > my) cy = my;
+                if (cx < 0) cx = 0;
+                if (cy < 0) cy = 0;
+                camx = (uint16_t)cx; camy = (uint16_t)cy;
+                wr16(0x1AF1, camx); wr16(0x1AF5, camy);
+                MickeyWsCamSnap();
+                fprintf(stderr, "coop: P%d balloon, camera back to %04X,%04X\n", p + 1, camx, camy);
+            }
+        }
         if (bx < camx + 24 - MickeyWsExtra()) bx = camx + 24 - MickeyWsExtra();
         if (bx > camx + 232 + MickeyWsExtra()) bx = camx + 232 + MickeyWsExtra();
+        int by0 = camy + 72;
+        balloon_free_spot(&bx, &by0, camx, camy);     /* never inside a wall */
         wr16(CO_PL(p) + PL_BX, (uint16_t)bx);
-        wr16(CO_PL(p) + PL_BY, (uint16_t)(camy + 72));
+        wr16(CO_PL(p) + PL_BY, (uint16_t)by0);
         wr16(CO_PL(p) + PL_TIMER, 0);
         s[PL_PHASE] = PH_BALLOON;
         if (g_ram[CO_MUSIC] && !(g_ram[CO_SOFT] >> p & 1)) queue_sound(g_ram[CO_MUSIC]);   /* after the jingle */
@@ -337,19 +395,31 @@ void on_parked(CpuState *cpu, uint32_t pc24)
     }
     /* Balloon: the pad of the player whose pass this is is in $02D0. */
     uint16_t held = rd16(0x02D0), pressed = rd16(0x02D2);
-    int bx = (int16_t)rd16(CO_PL(p) + PL_BX), by = (int16_t)rd16(CO_PL(p) + PL_BY);
+    int ox = (int16_t)rd16(CO_PL(p) + PL_BX), oy = (int16_t)rd16(CO_PL(p) + PL_BY);
+    int bx = ox, by = oy;
     uint16_t t = (uint16_t)(rd16(CO_PL(p) + PL_TIMER) + 1);
     wr16(CO_PL(p) + PL_TIMER, t);
-    if (held & 0x0200) { bx--; g_ram[REC + 0x15] |= 1; }
-    if (held & 0x0100) { bx++; g_ram[REC + 0x15] &= (uint8_t)~1; }
-    if (held & 0x0800) by--;
-    if (held & 0x0400) by++;
-    if (!(t & 31)) by += (t & 32) ? 1 : -1;           /* gentle bob */
+    int dx = 0, dy = 0;
+    if (held & 0x0200) { dx = -1; g_ram[REC + 0x15] |= 1; }
+    if (held & 0x0100) { dx = 1; g_ram[REC + 0x15] &= (uint8_t)~1; }
+    if (held & 0x0800) dy = -1;
+    if (held & 0x0400) dy = 1;
+    if (!(t & 31)) dy += (t & 32) ? 1 : -1;           /* gentle bob */
+    /* Walls stop it, an axis at a time (it slides along them). One already
+     * inside something (camera pushed it in) moves freely to get out. */
+    int inside = balloon_hits(ox, oy);
+    if (dx && (inside || !balloon_hits(bx + dx, by))) bx += dx;
+    if (dy && (inside || !balloon_hits(bx, by + dy))) by += dy;
     /* inside the split screen's "too far" edges (split_far), with room */
     if (bx < camx + 32 - MickeyWsExtra()) bx = camx + 32 - MickeyWsExtra();
     if (bx > camx + 224 + MickeyWsExtra()) bx = camx + 224 + MickeyWsExtra();
     if (by < camy + 56) by = camy + 56;
     if (by > camy + 200) by = camy + 200;
+    if (!inside && balloon_hits(bx, by)) {            /* the screen edge pushed it into a wall */
+        int fx = bx, fy = by;
+        balloon_free_spot(&fx, &fy, camx, camy);
+        bx = fx; by = fy;
+    }
     wr16(CO_PL(p) + PL_BX, (uint16_t)bx);
     wr16(CO_PL(p) + PL_BY, (uint16_t)by);
     wr16(REC + 0x0C, (uint16_t)bx);
@@ -388,6 +458,27 @@ void death_frame(void)
         s[PL_PARKED] = 0;
         s[PL_PHASE] = PH_ALIVE;
         g_ram[r + 0x08] |= 0x08;
+    }
+    /* Last firm ground: a living player whose feet kept the same Y for 8
+     * frames. A balloon with nobody alive comes back there (on_parked),
+     * not where the camera was left: following the last one down a deep
+     * chasm (save0) it ended at the level's bottom, and the balloon, kept
+     * inside that frozen screen, could never rise back to the ground. */
+    {
+        static uint16_t py[2];
+        static uint8_t still[2];
+        if (!s_in_level) g_ram[CO_SAFE + 4] = 0;
+        for (int p = 0; p < 2; p++) {
+            uint32_t r = p ? CO_REC : REC;
+            uint16_t y = rd16(r + 0x0F);
+            if (!s_in_level || !alive(p) || y != py[p]) still[p] = 0;
+            else if (still[p] >= 8 || ++still[p] == 8) {
+                wr16(CO_SAFE, rd16(r + 0x0C));
+                wr16(CO_SAFE + 2, y);
+                g_ram[CO_SAFE + 4] = 1;
+            }
+            py[p] = y;
+        }
     }
     /* Only in play: the black screen between areas ($02AD = $41) walks the
      * player with INC $0C until the low byte is $50, from wherever he was,

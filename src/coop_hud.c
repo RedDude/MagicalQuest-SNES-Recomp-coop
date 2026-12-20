@@ -141,7 +141,7 @@ static void put_coins(uint16_t (*g)[32])
     g[0][15] = 0x206E; g[0][16] = 0x206F;
     g[1][15] = 0x207E; g[1][16] = 0x207F;
     int v = g_ram[0x02A8] * 100 + g_ram[0x02A9] * 10 + g_ram[0x02AA];
-    if (MickeyCoinsUncapped() && g_ram[0x1F8F0] <= 99) v += g_ram[0x1F8F0] * 1000;
+    if (MickeyCoinsUncapped() && g_ram[CO_BASE + 0xF0] <= 99) v += g_ram[CO_BASE + 0xF0] * 1000;
     char d[8];                               /* centred under the icon, pink like the stock count */
     int n = snprintf(d, sizeof d, "%d", v);
     for (int i = 0, c = 16 - (n + 1) / 2; i < n; i++) g[2][c + i] = (uint16_t)(0x2800 + d[i] - '0');
