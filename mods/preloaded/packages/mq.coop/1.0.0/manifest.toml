@@ -74,6 +74,16 @@ step = 8
 
 [[option]]
 feature = "coop"
+id = "revive_cost"
+label = "Coins to come back with Start at 0 lives (-1 = off)"
+type = "integer"
+default = 50
+min = -1
+max = 999
+step = 1
+
+[[option]]
+feature = "coop"
 id = "split"
 label = "Split screen (test)"
 type = "choice"

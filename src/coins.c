@@ -49,6 +49,9 @@ static void set_total(int32_t v)
     g_ram[COINS + 2] = (uint8_t)(v % 10);
 }
 
+int32_t MickeyCoinsGet(void) { return get_total(); }
+void MickeyCoinsSet(int32_t v) { set_total(v); }
+
 static int32_t price(void) { return g_ram[0x1A] * 100 + g_ram[0x1B] * 10 + g_ram[0x1C]; }
 
 static void on_add1(CpuState *cpu, uint32_t pc)

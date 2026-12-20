@@ -74,6 +74,8 @@ static struct { uint8_t world, area, stage; } s_levels[MAX_LEVELS];
 static int s_nlevels, s_level, s_warp = -1;
 
 static int s_open, s_row, s_col;
+static unsigned s_frame;                       /* simulated frames since boot (or the last reset) */
+static int s_fc_on;                            /* frame counter on screen */
 static uint32_t s_flags;                       /* bit (row*2 + player) */
 static int flag_bit(int row, int p) { return row * 2 + (kRows[row].per_player ? p : 0); }
 static int is_on(int row, int p) { return (s_flags >> flag_bit(row, p)) & 1; }
@@ -151,6 +153,13 @@ static void poll_keys(void)
     int lt = edge(SDL_SCANCODE_LEFT, &pLt), rt = edge(SDL_SCANCODE_RIGHT, &pRt);
     int ok = edge(SDL_SCANCODE_RETURN, &pRet) | edge(SDL_SCANCODE_SPACE, &pSp);
 
+    {   /* N: frame counter on/off; Shift+N: back to 0 */
+        static uint8_t pN;
+        if (edge(SDL_SCANCODE_N, &pN) && !s_open) {
+            if (key_down(SDL_SCANCODE_LSHIFT) | key_down(SDL_SCANCODE_RSHIFT)) { s_frame = 0; s_fc_on = 1; }
+            else if (!shiftctrl) s_fc_on = !s_fc_on;
+        }
+    }
     if (edge(SDL_SCANCODE_U, &pU) && !shiftctrl && !s_open) s_flags ^= 1u << flag_bit(R_SWAPINPUT, 0);
     if (edge(SDL_SCANCODE_I, &pI) && !shiftctrl && !s_open) MickeyCoopRequestPosSwap();
     {   /* l2 of [player1] / [player2] in keybinds.ini (the SNES has no L2): balloon */
@@ -226,6 +235,7 @@ void MickeyCheatsBeforeFrame(void)
     static int frame;
     if (!frame) load_l2();
     ++frame;
+    ++s_frame;
     if (s_open_at >= 0 && frame == s_open_at) s_open = 1;
     if (s_warp_at >= 0 && frame >= s_warp_at && s_nlevels) { s_warp = s_warp_idx % s_nlevels; s_warp_at = -1; }
     poll_keys();
@@ -245,6 +255,8 @@ void MickeyCheatsBeforeFrame(void)
 }
 
 int MickeyCheatsOpen(void) { return s_open; }
+void MickeyFrameCounterReset(void) { s_frame = 0; }   /* after a save state loads */
+int MickeyFrameCounterOn(void) { return s_fc_on; }
 
 /* collision view (src/debug_collision.c), not a cheat: no RAM writes */
 void MickeyCollisionDraw(uint8_t *dst, size_t pitch, int fw, int fh, int tiles, int bodies);
@@ -297,6 +309,7 @@ void MickeyCheatsOnRomLoaded(const uint8_t *rom, size_t size)
             }
         }
     }
+    { const char *fc = getenv("MQ_FRAMES"); if (fc && *fc && *fc != '0') s_fc_on = 1; }
     const char *m = getenv("MQ_CHEATS_MENU");
     if (m && *m) s_open_at = atoi(m);
     const char *wv = getenv("MQ_CHEATS_WARP");
@@ -327,10 +340,17 @@ void MickeyCheatsOnRomLoaded(const uint8_t *rom, size_t size)
 
 void MickeyCheatsDraw(uint8_t *dst, size_t pitch, int fw, int fh)
 {
-    if (!s_open) return;
     uint32_t *px = (uint32_t *)dst;
     int stride = (int)(pitch / 4);
     (void)fw;
+    if (s_fc_on) {
+        char b[24];
+        snprintf(b, sizeof b, "%u", s_frame);
+        int w = (int)strlen(b) * 8 + 6;
+        snes_ovl_fill_rect(px, stride, fh, 2, 2, w, 11, 0xC0000000u);
+        snes_ovl_draw_text(px, stride, fh, 5, 4, b, 0xFFFFFF60u, 1);
+    }
+    if (!s_open) return;
     const int x0 = 8, y0 = 4, w = 240, h = 24 + R_COUNT * 11 + 18;
     snes_ovl_fill_rect(px, stride, fh, x0, y0, w, h, COL_PANEL);
     snes_ovl_stroke_rect(px, stride, fh, x0, y0, w, h, COL_EDGE);

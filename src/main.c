@@ -67,6 +67,7 @@ static void MickeyPrepareFrame(
 int  MickeyCoopEnabled(void);   /* src/coop.c */
 void MickeyCheatsBeforeFrame(void);                                  /* src/cheats.c */
 int  MickeyCheatsOpen(void);
+int  MickeyFrameCounterOn(void);
 void MickeyCheatsDraw(uint8_t *dst, size_t pitch, int fw, int fh);
 int  MickeyCollisionViewOn(void);
 void MickeyCollisionViewDraw(uint8_t *dst, size_t pitch, int fw, int fh);
@@ -171,7 +172,7 @@ void MickeyCoopCycReport(void);
 static void MickeyEndSimFrame(const uint8_t *field, unsigned number) { (void)field; (void)number; MickeyCoopView2Render(); MickeyCoopCycReport(); }
 static int MickeyDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field, int fw, int fh, double alpha)
 {
-    int open = MickeyCheatsOpen();
+    int open = MickeyCheatsOpen() || MickeyFrameCounterOn();
     int shot = MickeyDevShotEnabled();
     int blank = MickeyWsBlankMargins(NULL, 0, fw, 0);         /* outside a level, wide frame */
     int split = MickeyCoopSplitActive();

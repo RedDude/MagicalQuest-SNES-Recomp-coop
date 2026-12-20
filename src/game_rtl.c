@@ -76,7 +76,9 @@ static void GameStateLoadExtra(struct SaveLoadInfo *sli, uint32_t version)
 }
 
 void MickeyWsOnStateLoaded(void);
-static void GameOnStateLoaded(uint32_t version) { (void)version; MickeyWsOnStateLoaded(); }
+void MickeyCoopOnStateLoaded(void);
+void MickeyFrameCounterReset(void);                  /* src/cheats.c */
+static void GameOnStateLoaded(uint32_t version) { (void)version; MickeyWsOnStateLoaded(); MickeyCoopOnStateLoaded(); MickeyFrameCounterReset(); }
 
 const RtlGameInfo kGameInfo = {
     .title = "magicalqueststarringmickeymousethe",
