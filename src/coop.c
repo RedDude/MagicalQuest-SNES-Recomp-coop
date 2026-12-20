@@ -39,12 +39,38 @@
  * beam does not see them. MQ_COOP_CYC=1 prints what each pass cost. */
 enum { FP_BUILD2, FP_SPAWN2, FP_P2, FP_N };
 static uint64_t s_fp_t0[FP_N], s_fp_sum[FP_N];
-static void fp_begin(int k) { s_fp_t0[k] = g_cpu.master_cycles; }
+/* Taking the clocks back at the end was not enough: the interpreter walks
+ * the beam after every opcode and the beam driver's frame deadline
+ * ($interp_bridge_set_master_deadline) ends the field in the middle of a
+ * long pass, so the split view's passes still made every other frame a lag
+ * frame (game logic at 30 fps). A free pass now holds the beam and lifts the
+ * deadline; at its end the clocks are taken back and the deadline is put at
+ * the beam's next V=225 again, as the driver sets it. */
+#include "snes/snes.h"
+#include "common_cpu_infra.h"
+static int s_fp_free;                      /* a free pass is running (they don't nest) */
+static void fp_begin_ex(int k, int free_pass)
+{
+    s_fp_t0[k] = g_cpu.master_cycles;
+    if (free_pass && g_snes && !s_fp_free) {
+        snes_sync_master_clock(g_snes, g_cpu.master_cycles);   /* pay what the beam is owed first */
+        snes_beam_hold(1);
+        interp_bridge_set_master_deadline(0);
+        s_fp_free = k + 1;
+    }
+}
+static void fp_begin(int k) { fp_begin_ex(k, k != FP_P2); }
 static void fp_end(int k, int refund)
 {
     uint64_t d = g_cpu.master_cycles > s_fp_t0[k] ? g_cpu.master_cycles - s_fp_t0[k] : 0;
     s_fp_sum[k] += d;
     if (refund && g_cpu.master_cycles >= d) g_cpu.master_cycles -= d;
+    if (s_fp_free == k + 1) {
+        s_fp_free = 0;
+        snes_beam_hold(0);
+        uint32_t to_vb = snes_master_clocks_until_line(g_snes, 225);
+        interp_bridge_set_master_deadline(g_snes->beamMasterLast + (to_vb ? to_vb : 357368u));
+    }
 }
 void MickeyCoopCycReport(void)
 {
@@ -106,6 +132,7 @@ static int s_trace;
 static int s_coop_on;
 /* Cheat menu (src/cheats.c): P2 reads P1's pad instead of her own. */
 int g_mickey_mirror_input;
+int g_mickey_swap_input;               /* cheats.c: P1 plays with pad 2, P2 with pad 1 */
 static int s_spawn2;                   /* 1 while P2's spawn pass runs (split) */
 static int s_in_level;                 /* the level HUD is up (set each frame) */
 static uint8_t s_shadow[0x2000];
@@ -160,10 +187,7 @@ static void swap_pstate(void)
     memcpy(g_ram + CO_PSTATE, t, PSTATE_LEN);
 }
 
-static void swap_p2_context_(void);
-static int s_dbgpos = -1;
-#define DBGPOS(tag) do { if (s_dbgpos < 0) s_dbgpos = getenv("MQ_DBG_POS") != 0; if (s_dbgpos) fprintf(stderr, "pos f=%u %-10s inp2=%d REC %04X,%04X pc%02X%04X | CO %04X,%04X pc%02X%04X\n", snes_frame_counter, tag, g_ram[CO_INP2], rd16(REC+0x0C), rd16(REC+0x0F), g_ram[REC+5], rd16(REC+3), rd16(CO_REC+0x0C), rd16(CO_REC+0x0F), g_ram[CO_REC+5], rd16(CO_REC+3)); if (s_dbgpos) fprintf(stderr, "      last %04X,%04X\n", rd16(0x197E), rd16(0x1981)); } while (0)
-#define swap_p2_context() do { DBGPOS("swapctx"); fprintf(s_dbgpos?stderr:stdout, s_dbgpos?"   @line %d\n":"", __LINE__); swap_p2_context_(); } while (0)
+static void swap_p2_context(void);
 static void swap_hook(void);
 static void swap_lives(void)
 {
@@ -176,7 +200,7 @@ static void swap_lives(void)
  * ($01:F6B0-$F6D5: hearts, not hurt). Runs with P2's status, globals and pad
  * swapped in; the player code then plays the transformation itself.
  * CO_PICK2 = pick + 1, 0 = none. */
-#define CO_PICK2   0x1F275u            /* $7F:F275 */
+#define CO_PICK2   0x1F27Fu            /* $7F:F27F (not $F275: that is CO_HELD, the event hold, which wiped it) */
 static void queue_sound(uint8_t id);
 static uint16_t rd16(uint32_t a);
 static void wr16(uint32_t a, uint16_t v);
@@ -272,6 +296,32 @@ uint8_t *MickeyCoopP2Lives(void) { return s_coop_on && g_ram[CO_ACTIVE] ? g_ram 
 uint8_t *MickeyCoopP2Record(void) { return s_coop_on && g_ram[CO_ACTIVE] ? g_ram + CO_REC : NULL; }
 uint8_t *MickeyCoopP2HurtTimer(void) { return s_coop_on && g_ram[CO_ACTIVE] ? g_ram + CO_BASE + 0xDC : NULL; }
 
+/* Swapped controls: $01:BBE4 reads both pads into $02C8/$02CA (held) and
+ * $02CC/$02CE (pressed, from the last held); $01:BC01 then uses them. The
+ * two pads are swapped in place before $BC01 and put back before the next
+ * $BBE4, so its edge detection still sees each pad's own last state. */
+static int s_pads_swapped;
+static void swap_pads_ram(void)
+{
+    swap_bytes(0x02C8, 0x02CA, 2);
+    swap_bytes(0x02CC, 0x02CE, 2);
+    s_pads_swapped ^= 1;
+}
+static void on_pad_read(CpuState *c, uint32_t pc) { (void)c; (void)pc; if (s_pads_swapped) swap_pads_ram(); }
+static void on_pad_select(CpuState *c, uint32_t pc)
+{
+    (void)c; (void)pc;
+    if (s_coop_on && g_mickey_swap_input && !s_pads_swapped) swap_pads_ram();
+}
+
+/* Balloon on purpose, like the distance one (no life, hearts kept), when
+ * the partner is in play: L + R + Select pressed together (one of them this
+ * frame), or a request from cheats.c (the keyboard's l2 key).
+ * Position swap: a request from cheats.c (key I) trades Mickey's and
+ * Minnie's places. Between frames: REC = P1, CO_REC = P2. */
+static int alive(int p);
+static int balloon_safe(int p);
+static void distance_balloon(int p);
 /* Same as $01:BC01 with pad index 1. */
 static void select_pad2(void)
 {
@@ -434,7 +484,6 @@ static void on_death(CpuState *cpu, uint32_t pc24)
 static void park(int p);
 static void on_pit(CpuState *cpu, uint32_t pc24)
 {
-    DBGPOS("pit");
     (void)cpu; (void)pc24;
     if (!s_coop_on || !g_ram[CO_ACTIVE]) return;
     int p = cur_player();
@@ -622,7 +671,6 @@ static void on_gameover(CpuState *c, uint32_t pc) { (void)c; (void)pc; if (s_coo
 /* Parked coroutine, once per pass of its player. */
 static void on_parked(CpuState *cpu, uint32_t pc24)
 {
-    DBGPOS("parked");
     (void)cpu; (void)pc24;
     int p = cur_player();
     uint8_t *s = pl(p);
@@ -768,8 +816,7 @@ static void death_frame(void)
 #define CO_OWNER1  (CO_G2 + 0x84)       /* 4 bytes, bit n = slot n is P1's */
 #define CO_SNAP    (CO_G2 + 0x90)       /* 32 bytes, slot states before a player pass */
 
-static void swap_p2_context_(void);
-static void swap_p2_context_(void)
+static void swap_p2_context(void)
 {
     swap_record();
     swap_pstate();
@@ -1072,6 +1119,7 @@ static void ev_frame(void)
 #define SPLIT_VLIM 180
 static int s_vlim = SPLIT_VLIM;            /* MQ_COOP_VLIM */
 static int s_split_view, s_split_a, s_split_b;   /* on, left/right player's screen x */
+int MickeyWsBoss(void);                    /* widescreen.c: a (mid-)boss fight, shown at 4:3 */
 #define CO_PREV    (CO_BASE + 0xA0)    /* last frame's x, y of P1 then P2 (in the unused swap scratch) */
 int MickeyCoopSplit(void) { return s_coop_on && s_split; }
 
@@ -1100,6 +1148,31 @@ static void distance_balloon(int p)
     wr16(CO_PL(p) + PL_TIMER, 1);                                  /* balloon on his next pass */
     g_ram[CO_SOFT] |= (uint8_t)(1u << p);
     fprintf(stderr, "coop: P%d too far, balloon\n", p + 1);
+}
+
+static int s_balloon_req, s_posswap_req;
+void MickeyCoopRequestBalloon(int p) { s_balloon_req |= 1 << p; }
+void MickeyCoopRequestPosSwap(void) { s_posswap_req = 1; }
+static void lr_balloon(void)
+{
+    int req = s_balloon_req, sw = s_posswap_req;
+    s_balloon_req = s_posswap_req = 0;
+    if (!s_coop_on || !g_ram[CO_ACTIVE] || !s_in_level) return;
+    for (int p = 0; p < 2; p++) {
+        int q = (p == 1 && g_mickey_mirror_input) ? 0 : p;
+        uint16_t held = rd16(0x02C8 + q * 2), pressed = rd16(0x02CC + q * 2);
+        int combo = (held & 0x2030) == 0x2030 && (pressed & 0x2030);
+        if (!combo && !(req >> p & 1)) continue;
+        if (!alive(1 - p) || !balloon_safe(p)) continue;
+        distance_balloon(p);
+        fprintf(stderr, "coop: P%d balloon on request\n", p + 1);
+    }
+    if (sw && alive(0) && alive(1) && !pl(0)[PL_PARKED] && !pl(1)[PL_PARKED] && !g_ram[CO_EV]) {
+        swap_bytes(REC + 0x0B, CO_REC + 0x0B, 6);          /* x, y with their fractions */
+        swap_bytes(REC + 0x15, CO_REC + 0x15, 1);          /* facing */
+        for (int i = 0x19; i <= 0x20; i++) g_ram[REC + i] = g_ram[CO_REC + i] = 0;   /* no speed */
+        fprintf(stderr, "coop: swapped places\n");
+    }
 }
 
 static int s_dist_balloon;                 /* MQ_COOP_DBALLOON=1: distance balloon on (off for now) */
@@ -1156,6 +1229,33 @@ static int cam2_on(void)
     return s_coop_on && s_split && s_in_level && g_ram[CO_ACTIVE] && in_view(1);
 }
 
+/* Rooms: a level is cut into rooms by 256-px pages missing from BG1's page
+ * table ($7F:FC22, word per page, 16 a row, negative = missing; $01:C69B).
+ * P1's camera never shows one: after the clamp to the level's ends
+ * ($01:C565) it is pushed to the next page when its left (top) edge is on a
+ * missing page, or back to its page's start when its right (bottom) edge is
+ * ($01:C5FB / $01:C651). P2's camera does the same. */
+static int page_missing(int x, int y)
+{
+    if (x < 0 || y < 0) return 1;
+    uint32_t i = 0x1FC22u + (uint32_t)(((y >> 3) & 0x1E0) | ((x >> 7) & 0x1E));
+    return (g_ram[i + 1] & 0x80) != 0;
+}
+static void cam_rooms(int *px, int *py, int e)
+{
+    int x = *px, y = *py;
+    /* horizontally the whole wide field: camera - e .. camera + 255 + e */
+    int l = x - e, r = x + 255 + e;
+    if (page_missing(l, y) || page_missing(l, y + 255)) {
+        int n = (l & ~0xFF) + 0x100;
+        if (!page_missing(n, y) || !page_missing(n, y + 255)) x = n + e;
+    } else if (page_missing(r, y) || page_missing(r, y + 255)) x = (r & ~0xFF) - 256 - e;
+    if (page_missing(x, y) || page_missing(x + 255, y)) {
+        if (!page_missing(x, y + 256) || !page_missing(x + 255, y + 256)) y = (y & ~0xFF) + 0x100;
+    } else if (page_missing(x, y + 255) || page_missing(x + 255, y + 255)) y &= ~0xFF;
+    *px = x; *py = y;
+}
+
 static void cam2_pos(int *cx, int *cy)
 {
     /* rec_of: during an object's turn that sees P2 (or P2's own pass) her
@@ -1167,6 +1267,7 @@ static void cam2_pos(int *cx, int *cy)
     if (xm >= 2 * e) { if (x > xm - e) x = xm - e; if (x < e) x = e; }
     else x = xm / 2;
     if (y > ym) y = ym; if (y < 0) y = 0;
+    cam_rooms(&x, &y, e);
     *cx = x; *cy = y;
 }
 
@@ -1257,6 +1358,40 @@ static void dbg_alloc(CpuState *c, uint32_t pc)
     else fprintf(stderr, "sp2 alloc FAIL free=%02X\n", g_ram[0x194A]);
 }
 
+/* $02:F389 (A = type of map entry $20, about to be spawned): with two
+ * spawners an entry could end up alive twice (save4: two of the same enemy),
+ * and the full table then had no slot left for the leaf maker ($2D). Skip an
+ * entry whose object is still alive; $02:F3CC goes on to the next entry. */
+static void on_spawn_entry(CpuState *c, uint32_t pc)
+{
+    (void)pc;
+    uint8_t idx = g_ram[(uint16_t)(c->D + 0x20)], type = c->A & 0xFF;
+    /* P2's spawner sweeping from P1's camera to hers (a restart: load, split
+     * view opening) used to spawn everything on the way; those objects died
+     * a frame later but held the 4 sprite VRAM blocks ($194F-$1952) just when
+     * the leaf maker in her view asked for one, and the spawner never asks
+     * again. Entries far from her view wait for a camera to reach them. */
+    if (s_spawn2) {
+        uint16_t y = c->Y;                            /* $1E: entry offset, table $DDF0 in bank DB */
+        uint32_t o = (uint32_t)(c->DB & 0x7F) * 0x8000u + (0xDDF0u - 0x8000u) + y;
+        int ex = g_rom[o + 2] | (g_rom[o + 3] & 0x3F) << 8, ey = g_rom[o + 4] | (g_rom[o + 5] & 0x3F) << 8;
+        int cx, cy, e = MickeyWsExtra();
+        cam2_pos(&cx, &cy);
+        if (ex < cx - e - 0x80 || ex > cx + 256 + e + 0x80 || ey < cy - 0x80 || ey > cy + 224 + 0x80) {
+            redirect(0x02F3CC);
+            return;
+        }
+    }
+    for (int i = 1; i < 32; i++) {
+        const uint8_t *e = g_ram + 0x0490 + i * 0x50;
+        if (e[0] && e[6] == type && e[0x34] == idx) {
+            g_ram[0xC700 + idx] |= 1;
+            redirect(0x02F3CC);
+            return;
+        }
+    }
+}
+
 /* $02:F1B0, a level's spawn set-up: P2's spawner starts over. */
 static void on_spawn_reset(CpuState *c, uint32_t pc) { (void)c; (void)pc; s_sp2_valid = 0; }
 
@@ -1280,7 +1415,7 @@ static void on_range(CpuState *c, uint32_t pc)
 }
 
 /* The frame's two halves: latched before each frame, applied in draw_frame. */
-#define SPLIT_HUD_H 40                            /* the HUD's lines: drawn without BG3, HUD put back on top */
+#define SPLIT_HUD_H 48                            /* the HUD's lines: drawn without BG3, HUD put back on top */
 static uint32_t *s_v1buf;                         /* P1's view without the HUD (lines < SPLIT_HUD_H) */
 static int s_v1ok, s_v1cx, s_v1cy;
 static uint8_t s_hudmask[1024 * SPLIT_HUD_H];   /* 1 = HUD pixel, from the last fresh P1 view */
@@ -1306,7 +1441,7 @@ static void split_frame(void)
         }
         if (still[0] >= 8 && still[1] >= 8) settled = 1;
     }
-    if (!s_split || !s_in_level || !settled || !in_view(0) || !in_view(1)) { s_split_view = 0; return; }
+    if (!s_split || !s_in_level || !settled || !in_view(0) || !in_view(1) || MickeyWsBoss()) { s_split_view = 0; return; }
     int e = MickeyWsExtra();
     /* P1 at his place in the game's frame; P2 in hers (P2's view) */
     s_split_a = (int16_t)(rd16(REC + 0x0C) - rd16(0x1DB5));
@@ -1382,6 +1517,42 @@ int MickeyCoopSplitActive(void) { return s_split_view || s_warn[0] || s_warn[1];
  * she skips the fight and can take the exit behind it. */
 static int s_lockwait_frame = -100;
 static void on_lock_wait(CpuState *c, uint32_t pc) { (void)c; (void)pc; s_lockwait_frame = snes_frame_counter; }
+
+/* The lock itself waits for both players: a living player who is not on
+ * P1's screen (camera - e + 16 .. camera + 240 + e) holds it back, so a
+ * fight never starts with the partner left behind. $02:91E8 is the mid-boss
+ * controller's "camera reached" exit (its wait: BRK at $02:91E4, then back to
+ * the test); the stage bosses wait the same way in bank $03 (k_lock_go). */
+static int both_near(void)
+{
+    if (!s_coop_on || !g_ram[CO_ACTIVE]) return 1;
+    int e = MickeyWsExtra(), cam = rd16(0x1AF1);
+    for (int p = 0; p < 2; p++) {
+        if (!alive(p) || pl(p)[PL_PARKED]) continue;
+        int x = rd16(rec_of(p) + 0x0C);
+        if (x < cam + 16 - e || x > cam + 240 + e) return 0;
+    }
+    return 1;
+}
+/* { exit when the camera has arrived, the wait's BRK } */
+#define LOCK_N 6
+static const uint32_t k_lock_go[LOCK_N][2] = {
+    { 0x0291E8u, 0x0291E4u },          /* mid-boss controller */
+    { 0x03E45Du, 0x03E453u },          /* stage bosses: camera >= $300 */
+    { 0x03E4E6u, 0x03E4DCu },          /*   >= $100 */
+    { 0x03E621u, 0x03E617u },          /*   >= $200 */
+    { 0x03E6C1u, 0x03E6B7u },          /*   >= $100 (kind $6C) */
+    { 0x03CC2Bu, 0x03CC22u },          /*   high byte >= 1 (then camera x = $100) */
+};
+static void on_lock_go(CpuState *c, uint32_t pc)
+{
+    (void)c;
+    /* (not s_lockwait_frame: its clamp would pull P2 onto P1's screen and
+     * start the fight at once; she has to come back herself) */
+    if (both_near()) return;
+    for (int i = 0; i < LOCK_N; i++)
+        if (k_lock_go[i][0] == pc) { redirect(k_lock_go[i][1]); return; }
+}
 static int lock_pending(void)
 {
     if (g_ram[0x1D8D] || snes_frame_counter - s_lockwait_frame <= 2) return 1;
@@ -1392,13 +1563,29 @@ static int lock_pending(void)
     return 0;
 }
 
+int MickeyCoopLockPending(void) { return lock_pending(); }   /* debug_collision.c */
+int MickeyCoopCam2(int *cx, int *cy)                        /* debug_collision.c */
+{
+    if (!cam2_on() || !s_split_view) return 0;
+    cam2_pos(cx, cy);
+    return 1;
+}
+
+void MickeyWsCamSnap(void);                 /* widescreen.c */
+int MickeyClampIndex(const CpuState *cpu)   /* X at $01:E502 (also widescreen.c) */
+{
+    return (cpu->P & 0x10) ? g_ram[0x1995] : rd16(0x1995);
+}
 static void on_screen_clamp(CpuState *cpu, uint32_t pc)
 {
     (void)pc;
-    if (!s_split || g_ram[0x1995] || g_ram[0x1996]) return;
+    /* LDX $1995 reads $1996 too only with a 16-bit index; the fruit's slide
+     * sets $1996 (INC at $01:D2C6/$D427) with an 8-bit one, and bailing then
+     * clamped P2 to P1's camera (a jump of up to her distance from him). */
+    if (!s_split || MickeyClampIndex(cpu)) return;
     int e = MickeyWsExtra();
     int cam = rd16(0x1AF1), cmax = rd16(0x1D82);
-    if (g_ram[CO_INP2]) {
+    if (g_ram[CO_INP2] && !MickeyWsBoss()) {
         /* P2 is free of P1's screen, but not of the level's ends, nor of
          * P1's screen while a camera lock waits ahead */
         int lo = 16, hi = cmax + 240;
@@ -1410,8 +1597,8 @@ static void on_screen_clamp(CpuState *cpu, uint32_t pc)
         redirect(0x01E51D);
         return;
     }
-    if (e <= 0) return;
-    int lo = cam + 16 - e, hi = cam + 240 + e;
+    if (e <= 0 && !g_ram[CO_INP2]) return;     /* P1 at 4:3: the stock clamp */
+    int lo = cam + 16 - e, hi = cam + 240 + e;   /* a boss fight: both on the one screen */
     if (lo < 16) lo = 16;
     if (hi > cmax + 240) hi = cmax + 240;
     uint32_t a = (uint32_t)cpu->D + 0x0C;
@@ -1612,6 +1799,28 @@ static void on_build_done(CpuState *c, uint32_t pc)
  * build for P2's view only adds to what P1's view found on screen. */
 static void on_offscreen(CpuState *c, uint32_t pc) { (void)c; (void)pc; if (s_build2) redirect(0x01919A); }
 
+/* A changed block (broken, collected) is put in the block map ($7F) and its
+ * metatile queued for VRAM: $01:AB71 / $01:ABA5 add an entry at $1EBF + X
+ * (count $1F5F, NMI $00:873D) with the tilemap address from $01:C091 of the
+ * world position $1A/$1C, never checking the screen. The 64x32 tilemap only
+ * holds the part around P1's camera, so a block P2 changes far away (her
+ * half of the split) wraps onto columns or rows P1 sees: garbage in
+ * Mickey's view. At the STA $1F5F ($01:ABA1 / $01:ABE3, A = X + 10) the
+ * entry is dropped when the block is outside the part P1's streaming
+ * keeps; the map has it, so the streaming and P2's view draw it. */
+static void on_blk_queue(CpuState *c, uint32_t pc)
+{
+    (void)pc;
+    if (!s_coop_on) return;
+    int e = MickeyWsExtra();
+    int cx = rd16(0x1AF1), cy = rd16(0x1AF5);
+    int x = (int16_t)rd16(0x001A) & ~15, y = (int16_t)rd16(0x001C) & ~15;
+    int xl = cx - e - 32, xh = cx + 256 + e + 32, yl = cy - 16, yh = cy + 240;
+    if (xh - xl > 512) xh = xl + 512;
+    if (x + 16 > xl && x < xh && y + 16 > yl && y < yh) return;
+    c->A = (uint16_t)(c->X & 0xFFFF);      /* count unchanged: entry dropped */
+}
+
 static int s_v2sx_pend;
 void MickeyCoopView2Render(void)
 {
@@ -1744,9 +1953,15 @@ void MickeyCoopView2Render(void)
     s_v2ok = 1; s_v2w = fw; s_v2dx = dx; s_v2dy = dy; s_v2sx = s_v2sx_pend;
 }
 
+#define GRAB_TYPE  0x5C
+static signed char s_grab_p[32] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                                    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+static int s_grab_n = -1;              /* the fish whose turn is running */
 static int s_turn_p = -1;              /* player the current object's turn saw (-1: not chosen) */
 static uint32_t s_obj_free;            /* free slots when the current object's turn began */
 static int s_obj_owner;
+
+
 static void on_slot_start(CpuState *cpu, uint32_t pc24)
 {
     (void)pc24;
@@ -1756,7 +1971,7 @@ static void on_slot_start(CpuState *cpu, uint32_t pc24)
     if (n == 0) {                       /* a player's pass: note the free slots */
         for (int i = 1; i < 32; i++) {
             g_ram[CO_SNAP + i] = g_ram[0x0490 + i * 0x50];
-            if (!g_ram[CO_SNAP + i]) set_owner(i, 0);
+            if (!g_ram[CO_SNAP + i]) { set_owner(i, 0); s_grab_p[i] = -1; }
         }
         if (s_coop_on) ev_pass();
         return;
@@ -1776,7 +1991,17 @@ static void on_slot_start(CpuState *cpu, uint32_t pc24)
     if (!g_ram[CO_ACTIVE] || g_ram[CO_INP2] || g_ram[CO_ESWAP] || !g_ram[d]) return;
     const uint8_t *e = g_ram + d;
     int use2;
-    if (owner_p2(n)) use2 = 1;
+    /* The fish ($5C) carries the player it caught: its turn keeps that one,
+     * dead or not, or it grabs the partner (anywhere) and drags him too. */
+    if (e[6] == GRAB_TYPE && s_grab_p[n] >= 0 && !alive(s_grab_p[n])) {
+        /* its catch died: it goes away (the stock delete, $03:92C9 via
+         * $92B1), or the balloon would pop right back into its mouth */
+        s_grab_p[n] = -1;
+        redirect(0x0392B1);
+        return;
+    }
+    if (e[6] == GRAB_TYPE && s_grab_p[n] >= 0) use2 = s_grab_p[n];
+    else if (owner_p2(n)) use2 = 1;
     else if (owner_p1(n)) use2 = 0;
     else if (g_ram[CO_EV]) use2 = ev_player() == 1;   /* the event's player only */
     else if (!alive(1)) use2 = 0;
@@ -1794,6 +2019,7 @@ static void on_slot_start(CpuState *cpu, uint32_t pc24)
     }
     if (s_snd_trace > 1) fprintf(stderr, "slot %d type %02X use2=%d d1=%d d2=%d\n", n, e[6], use2, dist(REC, e), dist(CO_REC, e));
     s_turn_p = use2;
+    if (e[6] == GRAB_TYPE) s_grab_n = n;
     if (!use2) return;
     s_ev_ctx = 1;
     swap_p2_context();
@@ -1824,6 +2050,10 @@ static void on_slot_end_body(CpuState *cpu, uint32_t pc24)
                 (cpu->D - 0x0490) / 0x50, g_ram[cpu->D + 6], cur_player() + 1);
     }
     s_ev_ctx = -1;
+    if (s_grab_n >= 0) {                    /* the fish: did it catch the one it saw? */
+        int n = s_grab_n; s_grab_n = -1;
+        if (s_grab_p[n] < 0 && g_ram[cpu->D] && (g_ram[REC + 0x08] & 0x80)) s_grab_p[n] = (signed char)cur_player();
+    }
     if (cpu->D == 0x0E40 && s_coop_on) {
         static int run2;
         if (run2) {                         /* P2's hook had its turn: swap back */
@@ -1887,7 +2117,6 @@ static int s_cam_hold;
 static uint16_t s_hold_cam[2];
 static void on_cam_in(CpuState *c, uint32_t pc)
 {
-    DBGPOS("cam_in");
     (void)c; (void)pc;
     if (!s_coop_on || !g_ram[CO_ACTIVE]) return;
     memcpy(g_ram + CO_CAM + 5, g_ram + 0x1AF1, 2);  /* camera before the update */
@@ -1921,7 +2150,6 @@ static void on_bump(CpuState *c, uint32_t pc)
 
 static void on_cam_out(CpuState *c, uint32_t pc)
 {
-    DBGPOS("cam_out");
     (void)c;
     if (s_cam_hold) {                      /* the camera as it was before the update */
         wr16(0x1AF1, s_hold_cam[0]); wr16(0x1AF5, s_hold_cam[1]);
@@ -1946,6 +2174,7 @@ static void on_cam_out(CpuState *c, uint32_t pc)
     if (s_split && !alive(0) && alive(1) && s_in_level && !g_ram[0x1D8D]) {
         int cx, cy;
         cam2_pos(&cx, &cy);
+        if (cx != rd16(0x1AF1) || cy != rd16(0x1AF5)) MickeyWsCamSnap();   /* the streaming rebuilds rows too */
         wr16(0x1AF1, (uint16_t)cx);
         wr16(0x1AF5, (uint16_t)cy);
         return;
@@ -1988,7 +2217,6 @@ static uint8_t s_intro_seen, s_entry_drop;
 
 static void coop_pre(CpuState *cpu, uint32_t pc24)
 {
-    DBGPOS("pre");
     (void)cpu; (void)pc24;
     uint8_t p1_state = g_ram[REC];
     if (g_ram[CO_ESWAP]) { g_ram[CO_ESWAP] = 0; memcpy(g_ram + 0x02D0, g_ram + CO_EPAD, 10); swap_p2_context(); }
@@ -2037,6 +2265,7 @@ static void coop_pre(CpuState *cpu, uint32_t pc24)
     ev_frame();
     if (g_ram[CO_ACTIVE]) {
         death_frame();
+        lr_balloon();
         /* $01:8471 for P2: last frame's position ($197D-$1982) */
         memcpy(g_ram + CO_G2 + 0x10 + 0x2D, g_ram + CO_REC + 0x0B, 4);
         memcpy(g_ram + CO_G2 + 0x10 + 0x31, g_ram + CO_REC + 0x0F, 2);
@@ -2072,7 +2301,6 @@ static void coop_pre(CpuState *cpu, uint32_t pc24)
 
 static void coop_post(CpuState *cpu, uint32_t pc24)
 {
-    DBGPOS("post");
     (void)cpu; (void)pc24;
     if (s_trace && g_ram[CO_ACTIVE]) {
         static uint8_t seen[0x2000];
@@ -2252,7 +2480,14 @@ static int p1_pick(void)
         uint16_t t = s_bar[0][c];
         int k = icon_costume(t);
         if (k < 0 || s_bar[0][c + 1] != t + 1 || s_bar[0][c - 1] == 0x2076) continue;
-        if (((t >> 10) & 7) != 4) return k;
+        /* s_bar is only refreshed when the game redraws the bar, so after a
+         * state load / transformation it can show an old pick. Trust it only
+         * if the game's own pick ($0332 into the order nibbles $032E/F) agrees. */
+        if (((t >> 10) & 7) != 4) {
+            int i = g_ram[0x0332] & 3;
+            int ram = (g_ram[0x032E + (i >> 1)] >> ((i & 1) * 4)) & 3;
+            return k == ram ? k : -1;
+        }
     }
     return -1;
 }
@@ -2447,6 +2682,59 @@ static void share_max_hearts(void)
     fprintf(stderr, "coop: max hearts shared (%d)\n", hi[0]);
 }
 
+/* Air meter: under water ($199E = 1) the player loses one unit of $199D a
+ * frame (238 on diving in, $01:C6FC); at 0 he is hurt, it goes back to $40
+ * and the game lets out its drowning bubble ($01:E0D9-$E13A). Not for the
+ * magician, who breathes in a bubble, nor during an event ($1994). Shown as
+ * the game's small bubbles, one per 30 frames left, under the lives block. P2's
+ * $1950-$19AF are at CO_G2 + $10 between frames. */
+void MickeyCoopAir(int idx, int on, int x, int y, int n, int dir, int blink);   /* coop_skin.c */
+int MickeyCoopHudP1Col(void);
+#define AIR_STEP 30
+static void air_frame(int two)
+{
+    static int off = -1;
+    if (off < 0) { const char *e = getenv("MQ_AIR_HUD"); off = e && e[0] == '0'; }
+    for (int p = 0; p < 2; p++) {
+        int on = 0, x = 0, y = 0, n = 0, dir = 1, blink = 0;
+        uint32_t blk = p ? CO_G2 + 0x10 - 0x1950 : 0;     /* + $19xx */
+        int costume = p ? g_ram[CO_PSTATE + 3] & 3 : g_ram[COSTUME] & 3;
+        int in_play = p ? two && g_ram[CO_ACTIVE] && alive(1) : !two || alive(0);
+        if (!off && in_play && g_ram[blk + 0x199E] && !g_ram[blk + 0x1994] && costume != 1) {
+            /* the player's hearts in the HUD buffer (rows 1-4): P1 left of
+             * the coins, P2 right of them; one player: all of them */
+            int c0 = 32, c1 = -1, r1 = -1;
+            for (int r = 1; r <= 4; r++)
+                for (int c = 0; c < 32; c++) {
+                    uint16_t t = hud_rd(r, c) & 0x3FF;
+                    if (t != 0x8E && t != 0x8F) continue;
+                    if (two && (p ? c < 16 : c >= 16)) continue;
+                    if (c < c0) c0 = c;
+                    if (c > c1) c1 = c;
+                    if (r > r1) r1 = r;
+                }
+            if (c1 >= 0) {
+                int air = g_ram[blk + 0x199D];
+                n = (air + AIR_STEP - 1) / AIR_STEP;
+                if (n > 8) n = 8;
+                blink = air < AIR_STEP;
+                /* under the player's lives block (the bracketed frame, HUD
+                 * rows 1-4), from its outer edge towards his hearts */
+                int fc;
+                if (!two) {                       /* stock 1P: the face at $206C */
+                    fc = 18;
+                    for (int c = 0; c < 31; c++) if ((hud_rd(1, c) & 0x3FF) == 0x06C) { fc = c; break; }
+                    dir = 1;
+                } else if (p) { fc = 19; dir = 1; }
+                else if (s_hud_mirror) { fc = MickeyCoopHudP1Col() + 3; dir = -1; }
+                else { fc = MickeyCoopHudP1Col(); dir = 1; }
+                x = fc * 8; y = 5 * 8; on = n > 0;
+            }
+        }
+        MickeyCoopAir(p, on, x, y, n, dir, blink);
+    }
+}
+
 /* Column of P1's round frame in our HUD (row 1): 9 mirrored, 1 classic. */
 int MickeyCoopHudP1Col(void) { return s_hud_mirror ? 9 : 1; }
 
@@ -2457,6 +2745,7 @@ void MickeyCoopHudFrame(void)
         MickeyCoopMapLatch(0, 0, 0, 0, 0, 0);
         MickeyCoopSkinHud(0, 0, 0, 0);
         s_split_view = 0;
+        air_frame(0);
         return;
     }
     fix_turn();
@@ -2471,7 +2760,7 @@ void MickeyCoopHudFrame(void)
     s_in_level = stock || ours;
     split_frame();
     split_warn_frame();
-    if (!stock && !ours) { MickeyCoopSkinHud(0, 0, 0, 0); return; }   /* no level HUD */
+    if (!stock && !ours) { MickeyCoopSkinHud(0, 0, 0, 0); air_frame(1); return; }   /* no level HUD */
     share_max_hearts();
     int dirty = strip_bar();
 
@@ -2510,6 +2799,7 @@ void MickeyCoopHudFrame(void)
         for (int c = 0; c < 32; c++) dirty |= hud_wr(r + 1, c, g[r][c]);
     if (dirty) { g_ram[0x03F0]++; g_ram[0x03F1]++; }
     MickeyCoopSkinHud(1, face ? p2 + 1 : 0, 20 * 8, p2_grey);
+    air_frame(1);
 }
 
 int MickeyCoopEnabled(void) { return s_coop_on; }
@@ -2592,6 +2882,10 @@ void MickeyCoopOnRomLoaded(uint8_t *rom, size_t size)
     interp_bridge_add_pre_opcode_hook(DRAW_PC, on_p1_draw);
     s_snd_trace = getenv("MQ_SND_TRACE") ? atoi(getenv("MQ_SND_TRACE")) : 0;
     interp_bridge_add_pre_opcode_hook(0x0197FFu, on_sound);
+    interp_bridge_add_pre_opcode_hook(0x01ABA1u, on_blk_queue);
+    interp_bridge_add_pre_opcode_hook(0x01ABE3u, on_blk_queue);
+    interp_bridge_add_pre_opcode_hook(0x01BBE4u, on_pad_read);
+    interp_bridge_add_pre_opcode_hook(0x01BC01u, on_pad_select);
     interp_bridge_add_pre_opcode_hook(0x03910Fu, on_slot_start);
     interp_bridge_add_pre_opcode_hook(0x039139u, on_slot_end);
     interp_bridge_add_pre_opcode_hook(DEATH_PC, on_death);
@@ -2651,6 +2945,7 @@ void MickeyCoopOnRomLoaded(uint8_t *rom, size_t size)
         if (s_split) {
             interp_bridge_add_pre_opcode_hook(0x01E500u, on_screen_clamp);
             interp_bridge_add_pre_opcode_hook(0x0291DDu, on_lock_wait);
+            for (int i = 0; i < LOCK_N; i++) interp_bridge_add_pre_opcode_hook(k_lock_go[i][0], on_lock_go);
             interp_bridge_add_pre_opcode_hook(0x01853Du, on_build_done);
             interp_bridge_add_pre_opcode_hook(0x019193u, on_offscreen);
             if (getenv("MQ_SP2_DBG")) { interp_bridge_add_pre_opcode_hook(0x02F458u, dbg_alloc); interp_bridge_add_pre_opcode_hook(0x02F489u, dbg_alloc); interp_bridge_add_pre_opcode_hook(0x0392B1u, dbg_kill); interp_bridge_add_pre_opcode_hook(0x02F2ECu, dbg_alloc); interp_bridge_add_pre_opcode_hook(0x02F311u, dbg_alloc); interp_bridge_add_pre_opcode_hook(0x0392C9u, dbg_kill); }
@@ -2658,6 +2953,7 @@ void MickeyCoopOnRomLoaded(uint8_t *rom, size_t size)
             if (!(c2 && c2[0] == '0')) {
                 interp_bridge_add_pre_opcode_hook(0x0184FEu, on_spawn_done);
                 interp_bridge_add_pre_opcode_hook(0x02F1B0u, on_spawn_reset);
+                interp_bridge_add_pre_opcode_hook(0x02F389u, on_spawn_entry);
                 interp_bridge_add_pre_opcode_hook(0x039213u, on_range);
                 interp_bridge_add_pre_opcode_hook(0x01E1BAu, on_pit_test);
                 interp_bridge_add_pre_opcode_hook(0x03927Du, on_range_axis);

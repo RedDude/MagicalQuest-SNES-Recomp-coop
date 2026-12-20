@@ -243,7 +243,8 @@ static uint16_t s_p2px[P2_MAX_W * P2_MAX_H], s_facepx[16 * 16];
 
 
 /* The HUD face is the one extra object that does not move with a camera. */
-int MickeyCoopSkinIsHud(const PpuExtraObject *o) { return o->pixels == s_facepx; }
+static uint16_t s_airpx[2][8 * 8 * 8];
+int MickeyCoopSkinIsHud(const PpuExtraObject *o) { return o->pixels == s_facepx || o->pixels == s_airpx[0] || o->pixels == s_airpx[1]; }
 int MickeyCoopSkinP2Cam(const PpuExtraObject *o, int *cx, int *cy)
 {
     if (o->pixels != s_p2px) return 0;
@@ -557,8 +558,55 @@ static int build_map(PpuExtraObject *o)
     return 1;
 }
 
+/* Air left under water (coop.c air_frame): n of the game's small drowning
+ * bubbles (OBJ tile $8C, 8x8, from VRAM; OBJ palette 3, read from the ROM
+ * at $1F:E646 so it does not depend on what CGRAM holds), in a row from
+ * (x, y) towards dir; the last one blinks when it is the last. */
+static struct { int on, x, y, n, dir, blink; } s_air[2];
+static unsigned s_air_tick;
+void MickeyCoopAir(int idx, int on, int x, int y, int n, int dir, int blink)
+{
+    idx &= 1;
+    if (!on && !s_air[idx].on) return;
+    if (n > 8) n = 8;
+    s_air[idx].on = on && n > 0; s_air[idx].x = x; s_air[idx].y = y; s_air[idx].n = n;
+    s_air[idx].dir = dir; s_air[idx].blink = blink;
+    if (idx == 0) s_air_tick++;
+    build_objects();
+}
+
+static int build_air(PpuExtraObject *o, int idx)
+{
+    if (!s_air[idx].on || !g_ppu || !g_rom) return 0;
+    int n = s_air[idx].n;
+    if (s_air[idx].blink && (s_air_tick & 8)) n--;
+    if (n <= 0) return 0;
+    uint16_t tile[64];
+    unsigned base = ((unsigned)(g_ppu->obsel & 7) << 13) + 0x8C * 16;
+    const uint8_t *pal = g_rom + 0xFE646;             /* colours 1-15 */
+    for (int y = 0; y < 8; y++) {
+        uint16_t a = g_ppu->vram[(base + y) & 0x7FFF], b = g_ppu->vram[(base + 8 + y) & 0x7FFF];
+        for (int x = 0; x < 8; x++) {
+            int bit = 7 - x;
+            int c = ((a >> bit) & 1) | ((a >> (bit + 8)) & 1) << 1 | ((b >> bit) & 1) << 2 | ((b >> (bit + 8)) & 1) << 3;
+            tile[y * 8 + x] = c ? (uint16_t)(0x8000 | ((pal[(c - 1) * 2] | pal[(c - 1) * 2 + 1] << 8) & 0x7FFF)) : 0;
+        }
+    }
+    int w = n * 8;
+    uint16_t *px = s_airpx[idx];
+    for (int i = 0; i < n; i++)
+        for (int y = 0; y < 8; y++) memcpy(px + y * w + i * 8, tile + y * 8, 16);
+    memset(o, 0, sizeof *o);
+    o->x = s_air[idx].dir < 0 ? s_air[idx].x + 8 - w : s_air[idx].x;
+    o->y = s_air[idx].y;
+    o->width = (uint16_t)w; o->height = 8; o->stride = (uint16_t)w;
+    o->priority = 3; o->oamSlot = 0; o->order = 1;
+    o->pixels = px;
+    return 1;
+}
+
 #define FX_EXTRA 64
-static PpuExtraObject s_all[5 + FX_EXTRA];
+static PpuExtraObject s_all[7 + FX_EXTRA];
 static const PpuExtraObject *s_fxo; static size_t s_fxn;
 
 /* P2's costume effects (coop.c on_build_end): sprites redrawn from her tiles. */
@@ -575,6 +623,7 @@ static void build_objects(void)
     if (S.loaded && P.hud && P.face && build_face(&s_all[n])) n++;
     for (int i = 0; i < 2; i++) if (build_balloon(&s_all[n], i)) n++;
     if (build_map(&s_all[n])) n++;
+    for (int i = 0; i < 2; i++) if (build_air(&s_all[n], i)) n++;
     for (size_t i = 0; s_fxo && i < s_fxn; i++) s_all[n++] = s_fxo[i];
     if (g_ppu) PpuSetExtraObjects(g_ppu, n ? s_all : NULL, n);
 }

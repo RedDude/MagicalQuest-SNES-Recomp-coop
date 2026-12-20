@@ -94,6 +94,7 @@ static void on_spawn_step(CpuState *cpu, uint32_t pc);
 static void on_cam_bounds(CpuState *cpu, uint32_t pc);
 static void on_stream(CpuState *cpu, uint32_t pc);
 static void on_player_clamp(CpuState *cpu, uint32_t pc);
+int MickeyClampIndex(const CpuState *cpu);   /* coop.c */
 void MickeyWsOnRomLoaded(const uint8_t *rom, size_t size)
 {
     s_rom = rom; s_rom_size = size;
@@ -109,6 +110,29 @@ void MickeyWsOnRomLoaded(const uint8_t *rom, size_t size)
     if (ws_on()) fprintf(stderr, "widescreen: enabled\n");
 }
 
+/* Boss and mid-boss fights are shown at 4:3: the arenas are made for the
+ * 256-px view (walls, the boss's entrance and flight). $1D8D != 0 holds the
+ * camera there (1 = mid-boss, $02:91EA; 2 = boss, $03:E6B9 puts the camera
+ * on the arena first). A death also INCs it ($01:DF41, with hearts at 0):
+ * a lock that starts with no hearts left is not a fight. The object tables
+ * keep their width (s_table_extra) so nothing is spawned or killed again. */
+static int s_boss, s_lock_prev, s_table_extra;
+/* The change is eased: black bars close over the margins in EASE_FRAMES
+ * (smoothstep), then the field drops to 256 px (the host pillarboxes it the
+ * same way); after the fight the field is wide again behind full bars that
+ * open. s_bar = bar width each side; the players are held inside what is
+ * still visible (MickeyWsExtra). */
+#define EASE_FRAMES 40
+static int s_ease_t, s_bar, s_full;
+static void boss_frame(void)
+{
+    int lock = g_ram[0x1D8D];
+    if (!lock) s_boss = 0;
+    else if (!s_lock_prev) s_boss = g_ram[0x02B1] != 0 || lock >= 2;
+    s_lock_prev = lock;
+}
+int MickeyWsBoss(void) { return s_boss; }
+
 /* prepare_frame: the frame width for this window. */
 int MickeyWsFrameWidth(int drawable_w, int drawable_h)
 {
@@ -123,12 +147,14 @@ int MickeyWsFrameWidth(int drawable_w, int drawable_h)
         if (extra < 8) extra = 0;
         extra &= ~1;
     }
+    s_full = extra;
+    if (s_boss && s_ease_t >= EASE_FRAMES) extra = 0;   /* bars closed: 4:3 */
     s_extra = extra;
     return 256 + 2 * extra;
 }
 
 /* Visible margin in a level (0 elsewhere); coop.c widens its screen bounds. */
-int MickeyWsExtra(void) { return s_level ? s_extra : 0; }
+int MickeyWsExtra(void) { int v = s_extra - s_bar; return s_level && v > 0 ? v : 0; }
 
 static uint16_t rd16(uint32_t a) { return (uint16_t)(g_ram[a] | g_ram[a + 1] << 8); }
 
@@ -286,6 +312,8 @@ static void step_up(Tracker *t)
  * are moved to the new camera at once and the whole map is rebuilt there. */
 #define JUMP_MIN 16
 static int s_jumped;
+static int s_snap;                   /* co-op snapped the camera: rows may jump too */
+void MickeyWsCamSnap(void) { s_snap = 1; }
 static int s_clamp;                  /* level start: put the camera in bounds once the layers are up */
 static int s_realign;                /* a state was loaded: check the trackers once */
 static int s_respawn;                /* spawner edges are for another width: set them up again */
@@ -338,12 +366,15 @@ static void on_stream(CpuState *cpu, uint32_t pc)
         }
         int dx = (int16_t)(rd16(layer + 0x3B) - rd16(layer + 0x34));
         int dy = (int16_t)(rd16(layer + 0x3F) - rd16(layer + 0x36));
-        /* horizontal only: the game streams rows itself (a vertical jump
-         * rebuilt from the trackers broke the map under READY's fall) */
-        (void)dy;
-        if (dx < JUMP_MIN && dx > -JUMP_MIN) continue;
-        int nx = dx / 8, ny = 0;
-        if (nx > 200 || nx < -200 || ny > 200 || ny < -200) continue;   /* not a sane jump */
+        /* Horizontal only in general: the game streams rows itself (a
+         * vertical jump rebuilt from the trackers broke the map under READY's
+         * fall). Co-op's camera snap to P2 (MickeyWsCamSnap) also jumps rows:
+         * left to the game, a row a frame, that was waves of wrong tiles. */
+        int vy = s_snap && (dy >= JUMP_MIN || dy <= -JUMP_MIN);
+        if ((dx < JUMP_MIN && dx > -JUMP_MIN) && !vy) continue;
+        int nx = (dx < JUMP_MIN && dx > -JUMP_MIN) ? 0 : dx / 8, ny = vy ? dy / 8 : 0;
+        /* not a sane jump: past any level (a co-op snap to P2 can cross most of one) */
+        if (nx > 1024 || nx < -1024 || ny > 200 || ny < -200) continue;
         for (int k = 0; k < 4; k++) {
             Tracker t;
             tr_load(&t, layer + (uint32_t)k * 10);
@@ -365,6 +396,7 @@ static void on_stream(CpuState *cpu, uint32_t pc)
         moved = 1;
     }
     s_realign = 0;
+    s_snap = 0;
     if (moved && s_extra > 0) fill_margins(s_extra);
     if (moved) s_jumped = 1;
 }
@@ -465,8 +497,8 @@ static void on_cam_bounds(CpuState *cpu, uint32_t pc)
 static void on_player_clamp(CpuState *cpu, uint32_t pc)
 {
     (void)pc;
-    int m = s_extra;
-    if (m <= 0 || MickeyCoopSplit() || g_ram[0x1995] || g_ram[0x1996] || g_ram[0x1D8D]) return;
+    int m = s_extra - s_bar;
+    if (m <= 0 || MickeyCoopSplit() || MickeyClampIndex(cpu)) return;   /* boss: eased m */
     int cam = rd16(0x1AF1), cmax = rd16(0x1D82);
     int lo = cam + 16 - m, hi = cam + 240 + m;
     if (lo < 16) lo = 16;
@@ -497,7 +529,16 @@ static void on_spawn_step(CpuState *cpu, uint32_t pc)
 /* Before each frame. */
 void MickeyWsBeforeFrame(void)
 {
-    patch_tables(ws_on() ? s_extra : 0);
+    boss_frame();
+    if (s_boss ? s_ease_t < EASE_FRAMES : s_ease_t > 0) s_ease_t += s_boss ? 1 : -1;
+    {
+        int t = s_ease_t * 1000 / EASE_FRAMES;           /* smoothstep, per mille */
+        long sm = (long)t * t * (3000 - 2 * t) / 1000000; /* 0..1000 */
+        s_bar = s_extra > 0 ? (int)(s_full * sm / 1000) : 0;
+        if (s_bar > s_extra) s_bar = s_extra;
+    }
+    if (!s_boss) s_table_extra = ws_on() ? s_extra : 0;   /* a fight keeps the tables as they were */
+    patch_tables(s_table_extra);
     s_level = s_extra > 0 && level_up();
     if (s_level && g_ppu && s_rom) fill_margins(s_extra);
 }
@@ -519,6 +560,8 @@ int MickeyWsBlankMargins(uint8_t *dst, size_t pitch, int fw, int fh)
         if (l < 0) l = 0; if (l > m) l = m;
         if (r < 0) r = 0; if (r > m) r = m;
         if (g_ram[0x1D8D]) l = r = 0;             /* boss arenas: as before */
+        if (l < s_bar) l = s_bar;                  /* the boss fight's bars (eased) */
+        if (r < s_bar) r = s_bar;
         if (!l && !r) return 0;
     }
     if (!dst) return 1;

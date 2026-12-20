@@ -1,4 +1,4 @@
-/* Collision view (F10 menu rows "COLISAO TILES" / "COLISAO PERSONAGENS").
+/* Collision view (menu rows "TILE COLLISION" / "BODY COLLISION").
  *
  * Tiles: the game's point test $01:9E89 (X in $1A, Y in $1C):
  *   block = word $7F:FC00[ ((Y>>8)+1)*$20 & $1E0 | ((X>>8)+1)*2 & $1E ]
@@ -154,4 +154,157 @@ void MickeyCollisionDraw(uint8_t *dst, size_t pitch, int fw, int fh, int tiles, 
     int camx = r16(0x1AF1), camy = r16(0x1AF5), e = (fw - 256) / 2;
     if (tiles) draw_tiles(&f, camx, camy, e);
     if (bodies) draw_bodies(&f, camx, camy, e);
+}
+
+/* ---- camera bounds view (menu row "CAMERA BOUNDS") -------------------
+ * Camera (left/top) $1AF1/$1AF5, clamped to 0..$1D82 / 0..$1D84 at $01:C565,
+ * so the level spans 0..$1D82+256 x 0..$1D84+224. Rooms: 256-px pages with a
+ * negative word in BG1's page table $7F:FC22 (16 a row) are never shown
+ * (coop.c cam_rooms). Drawn: page grid, missing pages shaded, level ends,
+ * the stock 4:3 view, P2's split camera, and a minimap of the whole level. */
+int MickeyCoopCam2(int *cx, int *cy);       /* coop.c: 1 when P2's split camera is live */
+int MickeyCoopLockPending(void);            /* coop.c */
+
+static int page_gone(int x, int y)
+{
+    if (x < 0 || y < 0 || x >= 16 * 256 || y >= 16 * 256) return 1;
+    uint32_t i = 0x1FC22u + (uint32_t)(((y >> 3) & 0x1E0) | ((x >> 7) & 0x1E));
+    return (g_ram[i + 1] & 0x80) != 0;
+}
+
+static void text(Fb *f, int x, int y, const char *s, uint32_t c)
+{
+    blend(f, x - 2, y - 2, (int)strlen(s) * 8 + 3, 11, 0x000000, 170);
+    snes_ovl_draw_text(f->px, f->stride, f->h, x, y, s, 0xFF000000u | c, 1);
+}
+
+void MickeyCameraDraw(uint8_t *dst, size_t pitch, int fw, int fh)
+{
+    if (!in_level()) return;
+    Fb f = { (uint32_t *)dst, (int)(pitch / 4), fw, fh };
+    int camx = r16(0x1AF1), camy = r16(0x1AF5), e = (fw - 256) / 2;
+    int xm = r16(0x1D82), ym = r16(0x1D84);
+    int lw = xm + 256, lh = ym + 224;
+#define SX(wx) ((wx) - camx + e)
+#define SY(wy) ((wy) - camy)
+
+    /* pages in view: shade the missing ones, outline the grid */
+    for (int py = camy & ~255; py < camy + fh; py += 256)
+        for (int px = (camx - e) & ~255; px < camx - e + fw; px += 256) {
+            if (px < 0 || py < 0) continue;
+            if (page_gone(px, py)) blend(&f, SX(px), SY(py), 256, 256, 0xFF0000, 60);
+            vline(&f, SX(px), SY(py), 256, 0x808080);
+            hline(&f, SX(px), SY(py), 256, 0x808080);
+        }
+    /* level ends */
+    uint32_t ye = 0xFFE040;
+    blend(&f, SX(0) - 1, 0, 3, fh, ye, 256);
+    blend(&f, SX(lw) - 1, 0, 3, fh, ye, 256);
+    blend(&f, 0, SY(0) - 1, fw, 3, ye, 256);
+    blend(&f, 0, SY(lh) - 1, fw, 3, ye, 256);
+    /* stock 4:3 view */
+    box(&f, e, 0, 256, fh, 0x40E0FF);
+
+    int c2x, c2y, cam2 = MickeyCoopCam2(&c2x, &c2y);
+    if (cam2) box(&f, SX(c2x) - e, SY(c2y), fw, fh, 0xFF80FF);
+
+    /* minimap, top right */
+    int mw = 96, mh = lh * mw / (lw ? lw : 1);
+    if (mh > 64) { mh = 64; mw = lw * mh / (lh ? lh : 1); }
+    if (mw < 8) mw = 8; if (mh < 8) mh = 8;
+    int mx = fw - mw - 6, my = 6;
+#define MX(wx) (mx + (int)((long)(wx) * mw / lw))
+#define MY(wy) (my + (int)((long)(wy) * mh / lh))
+    blend(&f, mx - 1, my - 1, mw + 2, mh + 2, 0x000000, 190);
+    for (int py = 0; py < lh; py += 256)
+        for (int px = 0; px < lw; px += 256)
+            if (page_gone(px, py)) blend(&f, MX(px), MY(py), MX(px + 256) - MX(px), MY(py + 256) - MY(py), 0xFF0000, 120);
+    box(&f, mx - 1, my - 1, mw + 2, mh + 2, ye);
+    box(&f, MX(camx - e), MY(camy), MX(camx - e + fw) - MX(camx - e) + 1, MY(camy + fh) - MY(camy) + 1, 0x40E0FF);
+    if (cam2) box(&f, MX(c2x - e), MY(c2y), MX(c2x - e + fw) - MX(c2x - e) + 1, MY(c2y + fh) - MY(c2y) + 1, 0xFF80FF);
+    blend(&f, MX(r16(0x17F0)) - 1, MY(r16(0x17F2)) - 1, 3, 3, 0x30FF30, 256);
+    if (MickeyCoopEnabled() && MickeyCoopP2State() && g_ram[0x1F800])
+        blend(&f, MX(r16(0x1F200)) - 1, MY(r16(0x1F202)) - 1, 3, 3, 0xFF80FF, 256);
+
+    char buf[48];
+    snprintf(buf, sizeof buf, "CAM %d,%d MAX %d,%d", camx, camy, xm, ym);
+    text(&f, 6, fh - 24, buf, 0x40E0FF);
+    if (cam2) { snprintf(buf, sizeof buf, "CAM2 %d,%d", c2x, c2y); text(&f, 6, fh - 12, buf, 0xFF80FF); }
+    if (MickeyCoopLockPending()) text(&f, fw - 90, my + mh + 6, "CAMERA LOCK", 0xFF4040);
+#undef SX
+#undef SY
+#undef MX
+#undef MY
+}
+
+/* ---- spawn points / scene triggers (menu rows "SPAWN POINTS", "SCENE TRIGGERS")
+ * The level's object list is read by the spawner ($02:F1B0 / $02:F21D):
+ *   word $02:DDF0 + stage*2 ($02AD)  -> offset Y;  byte $02:DDF0+Y = count N;
+ *   entry i (6 bytes) at $02:DDF0 + Y + 1 + i*6:
+ *     +0 object type (class)      +1 low 5 bits -> object +$07, bit 0 forced on in the flag
+ *     +2/+3 X (14 bits), +3 bits 6-7 = difficulty (spawns when <= $0018)
+ *     +4/+5 Y (14 bits)
+ *   state byte $7E:C700 + i + 1: bit 0 = spawned (cleared again when the
+ *   object leaves range), bit 7 = used up for good; the spawner skips both.
+ * The spawner's window is $1F70*32 .. $1F6E*32 in X and $1F6A .. $1F6C in Y.
+ * Entries whose class has a zero hitbox ($00:C171 table) are scenery logic
+ * (boss / mid-boss controllers, cutscene starters, doors...): drawn as
+ * triggers; the rest are enemies and pickups. */
+static uint8_t rom8(uint32_t snes)
+{
+    uint8_t bank = (uint8_t)(snes >> 16); uint16_t a = (uint16_t)snes;
+    if (!g_rom || a < 0x8000) return 0;
+    return g_rom[(size_t)(bank & 0x7F) * 0x8000 + (a - 0x8000)];
+}
+
+static void draw_spawns(Fb *f, int camx, int camy, int e, int want_enemy, int want_trigger)
+{
+    uint32_t tab = 0x02DDF0u + (uint32_t)(g_ram[0x02AD] * 2);
+    uint16_t y0 = (uint16_t)(rom8(tab) | rom8(tab + 1) << 8);
+    if (y0 < 0x20) return;
+    uint32_t base = 0x02DDF0u + y0;
+    int n = rom8(base);
+    int diff = g_ram[0x0018], shown_e = 0, shown_t = 0;
+
+    if (want_enemy) {                                        /* the spawner's window */
+        int wx0 = r16(0x1F70) * 32, wx1 = r16(0x1F6E) * 32 + 32;
+        int wy0 = (int16_t)r16(0x1F6A), wy1 = (int16_t)r16(0x1F6C);
+        box(f, wx0 - camx + e, wy0 - camy, wx1 - wx0, wy1 - wy0, 0xFF9020);
+    }
+    for (int i = 0; i < n; i++) {
+        uint32_t en = base + 1 + (uint32_t)i * 6;
+        uint8_t type = rom8(en), b3 = rom8(en + 3);
+        int x = rom8(en + 2) | (b3 & 0x3F) << 8;
+        int y = rom8(en + 4) | (rom8(en + 5) & 0x3F) << 8;
+        int hw = (int16_t)rom16(0x00C171u + type * 4), hh = (int16_t)rom16(0x00C173u + type * 4);
+        int trig = hw == 0 && hh == 0;
+        if (trig ? !want_trigger : !want_enemy) continue;
+        int sx = x - camx + e, sy = y - camy;
+        if (sx < -16 || sy < -16 || sx > f->w + 16 || sy > f->h + 16) continue;
+        uint8_t st = g_ram[0xC700u + i + 1];
+        uint32_t c;
+        if (st & 0x80)               c = 0x909090;           /* used up */
+        else if ((b3 >> 6) > diff)   c = 0x703030;           /* wrong difficulty */
+        else if (st & 1)             c = trig ? 0x40FFFF : 0x40FF40;   /* spawned now */
+        else                         c = trig ? 0xFF40FF : 0xFFE040;   /* waiting */
+        if (trig) {                                          /* diamond */
+            blend(f, sx - 1, sy - 4, 3, 9, c, 256); blend(f, sx - 4, sy - 1, 9, 3, c, 256);
+        } else box(f, sx - 3, sy - 3, 7, 7, c);
+        hex2(f, sx - 4, sy - 13, type, c);
+        if (trig) shown_t++; else shown_e++;
+    }
+    char buf[48];
+    snprintf(buf, sizeof buf, "STAGE %02X ENT %d  DIFF %d", g_ram[0x02AD], n, diff);
+    text(f, 6, f->h - 36, buf, 0xFFFFFF);
+    snprintf(buf, sizeof buf, "ON SCREEN: ENEMY %d TRIG %d", shown_e, shown_t);
+    text(f, 6, f->h - 48, buf, 0xFFFFFF);
+    text(f, 6, f->h - 60, want_trigger && !want_enemy ? "MAGENTA WAIT  CYAN LIVE  GREY USED"
+                                                       : "YELLOW WAIT  GREEN LIVE  GREY USED", 0xB0B0B0);
+}
+
+void MickeySpawnDraw(uint8_t *dst, size_t pitch, int fw, int fh, int enemies, int triggers)
+{
+    if ((!enemies && !triggers) || !in_level()) return;
+    Fb f = { (uint32_t *)dst, (int)(pitch / 4), fw, fh };
+    draw_spawns(&f, r16(0x1AF1), r16(0x1AF5), (fw - 256) / 2, enemies, triggers);
 }

@@ -15,6 +15,8 @@
  *   coins       $02A8-$02AA = 9,9,9 (shared)
  *   same input  P2 reads P1's pad (coop.c select_pad2), global
  *   colisao     debug view of tile / body collision (src/debug_collision.c)
+ *   spawns      debug view of the level's object list: enemies / scene triggers (same file)
+ *   camera      debug view of camera bounds, rooms and P2's camera (same file)
  *
  * Level row (FASE): Left/Right walk every world/area pair, Return warps. The
  * warp runs at the top of the level frame ($01:8487, task 0): world $02AB,
@@ -42,23 +44,28 @@
 #include "desktop/sdl_compat.h"
 
 extern int g_mickey_mirror_input;                 /* src/coop.c */
+extern int g_mickey_swap_input;                   /* src/coop.c */
 uint8_t *MickeyCoopP2State(void);
 uint8_t *MickeyCoopP2Lives(void);
 uint8_t *MickeyCoopP2Record(void);
 uint8_t *MickeyCoopP2HurtTimer(void);
 
-enum { R_INVINCIBLE, R_LIVES, R_POWER, R_COSTUMES, R_COINS, R_SAMEINPUT, R_COLTILES, R_COLBODIES, R_LEVEL, R_COUNT };
+enum { R_INVINCIBLE, R_LIVES, R_POWER, R_COSTUMES, R_COINS, R_SAMEINPUT, R_SWAPINPUT, R_COLTILES, R_COLBODIES, R_CAMERA, R_SPAWNS, R_TRIGGERS, R_LEVEL, R_COUNT };
 /* shared rows have one switch, per-player rows have one per player */
 static const struct { const char *label; int per_player; } kRows[R_COUNT] = {
-    [R_INVINCIBLE] = { "INVULNERAVEL",       1 },
-    [R_LIVES]      = { "VIDAS INFINITAS",    1 },
-    [R_POWER]      = { "PODER INFINITO",     1 },
-    [R_COSTUMES]   = { "TODAS AS ROUPAS",    0 },
-    [R_COINS]      = { "MOEDAS INFINITAS",   0 },
-    [R_SAMEINPUT]  = { "P2 COPIA O INPUT P1", 0 },
-    [R_COLTILES]   = { "COLISAO TILES",      0 },
-    [R_COLBODIES]  = { "COLISAO PERSONAGENS", 0 },
-    [R_LEVEL]      = { "FASE",               0 },
+    [R_INVINCIBLE] = { "INVINCIBLE",         1 },
+    [R_LIVES]      = { "INFINITE LIVES",   1 },
+    [R_POWER]      = { "INFINITE POWER",    1 },
+    [R_COSTUMES]   = { "ALL COSTUMES",      0 },
+    [R_COINS]      = { "INFINITE COINS",   0 },
+    [R_SAMEINPUT]  = { "P2 COPIES P1 INPUT", 0 },
+    [R_SWAPINPUT]  = { "SWAP CONTROLS", 0 },
+    [R_COLTILES]   = { "TILE COLLISION",      0 },
+    [R_COLBODIES]  = { "BODY COLLISION", 0 },
+    [R_CAMERA]     = { "CAMERA BOUNDS",  0 },
+    [R_SPAWNS]     = { "ENEMY SPAWNS",   0 },
+    [R_TRIGGERS]   = { "SCENE TRIGGERS", 0 },
+    [R_LEVEL]      = { "LEVEL",              0 },
 };
 
 /* world/area pairs from the ROM table at $00:B79E (filled at ROM load) */
@@ -73,6 +80,33 @@ static int is_on(int row, int p) { return (s_flags >> flag_bit(row, p)) & 1; }
 static int any_on(int row) { return is_on(row, 0) | is_on(row, 1); }
 
 /* ---- keyboard (edge detected; polled once per simulated frame) ---------- */
+
+void MickeyCoopRequestBalloon(int p);              /* src/coop.c */
+void MickeyCoopRequestPosSwap(void);
+static SDL_Scancode s_l2[2] = { SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_UNKNOWN };
+
+/* Reads l2 from [player1]/[player2] of keybinds.ini (next to the exe). */
+static void load_l2(void)
+{
+    FILE *f = fopen("keybinds.ini", "r");
+    if (!f) return;
+    char line[256];
+    int p = -1;
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (*s == '[') { p = !strncmp(s, "[player1]", 9) ? 0 : !strncmp(s, "[player2]", 9) ? 1 : -1; continue; }
+        if (p < 0 || strncmp(s, "l2", 2) || (s[2] != ' ' && s[2] != '\t' && s[2] != '=')) continue;
+        char *v = strchr(s, '=');
+        if (!v) continue;
+        v++;
+        while (*v == ' ' || *v == '\t') v++;
+        char *e = v + strlen(v);
+        while (e > v && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+        if (*v && strcmp(v, "None")) s_l2[p] = SDL_GetScancodeFromName(v);
+    }
+    fclose(f);
+}
 
 static int key_down(int scancode)
 {
@@ -106,7 +140,7 @@ static int quote_down(void)
 
 static void poll_keys(void)
 {
-    static uint8_t pF10, pF10b, pEsc, pUp, pDn, pLt, pRt, pRet, pSp;
+    static uint8_t pI, pU, pF10, pF10b, pEsc, pUp, pDn, pLt, pRt, pRet, pSp;
     int shiftctrl = key_down(SDL_SCANCODE_LSHIFT) | key_down(SDL_SCANCODE_RSHIFT)
                   | key_down(SDL_SCANCODE_LCTRL) | key_down(SDL_SCANCODE_RCTRL);
     /* ' key: US layout = APOSTROPHE, ABNT2 = the key left of 1 (US grave position) */
@@ -117,6 +151,13 @@ static void poll_keys(void)
     int lt = edge(SDL_SCANCODE_LEFT, &pLt), rt = edge(SDL_SCANCODE_RIGHT, &pRt);
     int ok = edge(SDL_SCANCODE_RETURN, &pRet) | edge(SDL_SCANCODE_SPACE, &pSp);
 
+    if (edge(SDL_SCANCODE_U, &pU) && !shiftctrl && !s_open) s_flags ^= 1u << flag_bit(R_SWAPINPUT, 0);
+    if (edge(SDL_SCANCODE_I, &pI) && !shiftctrl && !s_open) MickeyCoopRequestPosSwap();
+    {   /* l2 of [player1] / [player2] in keybinds.ini (the SNES has no L2): balloon */
+        static uint8_t pL2[2];
+        for (int p = 0; p < 2; p++)
+            if (s_l2[p] != SDL_SCANCODE_UNKNOWN && edge(s_l2[p], &pL2[p]) && !s_open) MickeyCoopRequestBalloon(p);
+    }
     if (f10) { s_open = !s_open; return; }
     if (!s_open) return;
     if (esc) { s_open = 0; return; }
@@ -183,11 +224,13 @@ static void costume_bar_init(void)
 void MickeyCheatsBeforeFrame(void)
 {
     static int frame;
+    if (!frame) load_l2();
     ++frame;
     if (s_open_at >= 0 && frame == s_open_at) s_open = 1;
     if (s_warp_at >= 0 && frame >= s_warp_at && s_nlevels) { s_warp = s_warp_idx % s_nlevels; s_warp_at = -1; }
     poll_keys();
     g_mickey_mirror_input = is_on(R_SAMEINPUT, 0);
+    g_mickey_swap_input = is_on(R_SWAPINPUT, 0);
     if (!s_flags) return;
 
     apply_player(0, g_ram + 0x02B0, g_ram + 0x0372, g_ram + REC_FLAGS - 8, g_ram + HURT_TIMER);
@@ -205,10 +248,14 @@ int MickeyCheatsOpen(void) { return s_open; }
 
 /* collision view (src/debug_collision.c), not a cheat: no RAM writes */
 void MickeyCollisionDraw(uint8_t *dst, size_t pitch, int fw, int fh, int tiles, int bodies);
-int MickeyCollisionViewOn(void) { return any_on(R_COLTILES) | any_on(R_COLBODIES); }
+void MickeyCameraDraw(uint8_t *dst, size_t pitch, int fw, int fh);
+void MickeySpawnDraw(uint8_t *dst, size_t pitch, int fw, int fh, int enemies, int triggers);
+int MickeyCollisionViewOn(void) { return any_on(R_COLTILES) | any_on(R_COLBODIES) | any_on(R_CAMERA) | any_on(R_SPAWNS) | any_on(R_TRIGGERS); }
 void MickeyCollisionViewDraw(uint8_t *dst, size_t pitch, int fw, int fh)
 {
     MickeyCollisionDraw(dst, pitch, fw, fh, any_on(R_COLTILES), any_on(R_COLBODIES));
+    MickeySpawnDraw(dst, pitch, fw, fh, any_on(R_SPAWNS), any_on(R_TRIGGERS));
+    if (any_on(R_CAMERA)) MickeyCameraDraw(dst, pitch, fw, fh);
 }
 
 /* $01:8487 JSR $84D7 (the level frame) .. $01:8496: skip it while open. */
@@ -284,16 +331,16 @@ void MickeyCheatsDraw(uint8_t *dst, size_t pitch, int fw, int fh)
     uint32_t *px = (uint32_t *)dst;
     int stride = (int)(pitch / 4);
     (void)fw;
-    const int x0 = 8, y0 = 28, w = 240, h = 24 + R_COUNT * 14 + 22;
+    const int x0 = 8, y0 = 4, w = 240, h = 24 + R_COUNT * 11 + 18;
     snes_ovl_fill_rect(px, stride, fh, x0, y0, w, h, COL_PANEL);
     snes_ovl_stroke_rect(px, stride, fh, x0, y0, w, h, COL_EDGE);
-    snes_ovl_draw_text(px, stride, fh, x0 + 8, y0 + 6, "MENU DE CHEATS", COL_TEXT, 1);
+    snes_ovl_draw_text(px, stride, fh, x0 + 8, y0 + 6, "CHEAT MENU", COL_TEXT, 1);
     const int c1 = x0 + w - 68, c2 = x0 + w - 32;
     snes_ovl_draw_text(px, stride, fh, c1, y0 + 6, "P1", COL_DIM, 1);
     snes_ovl_draw_text(px, stride, fh, c2, y0 + 6, "P2", COL_DIM, 1);
     for (int r = 0; r < R_COUNT; r++) {
-        int y = y0 + 22 + r * 14;
-        if (r == s_row) snes_ovl_fill_rect(px, stride, fh, x0 + 3, y - 2, w - 6, 12, COL_SEL);
+        int y = y0 + 20 + r * 11;
+        if (r == s_row) snes_ovl_fill_rect(px, stride, fh, x0 + 3, y - 1, w - 6, 10, COL_SEL);
         snes_ovl_draw_text(px, stride, fh, x0 + 8, y, kRows[r].label, COL_TEXT, 1);
         if (r == R_LEVEL) {
             char buf[32];
@@ -308,11 +355,11 @@ void MickeyCheatsDraw(uint8_t *dst, size_t pitch, int fw, int fh)
             if (!kRows[r].per_player && p == 1) continue;
             int on = is_on(r, p);
             int cx = p ? c2 : c1;
-            snes_ovl_stroke_rect(px, stride, fh, cx + 4, y, 9, 9, COL_TEXT);
-            if (on) snes_ovl_fill_rect(px, stride, fh, cx + 6, y + 2, 5, 5, COL_ON);
+            snes_ovl_stroke_rect(px, stride, fh, cx + 4, y, 8, 8, COL_TEXT);
+            if (on) snes_ovl_fill_rect(px, stride, fh, cx + 6, y + 2, 4, 4, COL_ON);
             if (r == s_row && (kRows[r].per_player ? p == s_col : 1))
-                snes_ovl_stroke_rect(px, stride, fh, cx, y - 2, 17, 13, COL_EDGE);
+                snes_ovl_stroke_rect(px, stride, fh, cx + 1, y - 1, 15, 10, COL_EDGE);
         }
     }
-    snes_ovl_draw_text(px, stride, fh, x0 + 8, y0 + h - 14, s_row == R_LEVEL ? "</> ESCOLHE  ENTER VAI" : "'/ESC FECHA  ENTER MARCA", COL_DIM, 1);
+    snes_ovl_draw_text(px, stride, fh, x0 + 8, y0 + h - 14, s_row == R_LEVEL ? "</> PICK  ENTER GO" : "'/ESC CLOSE  ENTER TOGGLE", COL_DIM, 1);
 }
