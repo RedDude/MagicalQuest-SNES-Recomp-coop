@@ -15,7 +15,7 @@ Apertar F10 abre um menu com:
 - [ ] Pesquisar na internet cheats/códigos conhecidos do jogo (referência)
 
 ### Level selector
-- [ ] Escolher fase direto pelo menu (fase = world $02AB + area $02AC; MQ_START_LEVEL em main.c já faz isso no boot; falta trocar de fase com o jogo rodando)
+- [x] Escolher fase direto pelo menu (linha FASE do F10: </> escolhe, Enter vai; warp via restart $D4 em cheats.c; dev: MQ_CHEATS_WARP=<frame>:<idx>)
 
 ## Bugs / ajustes
 - [x] Z-index da Minnie: aparece por baixo da porta; itens aparecem sobre a mão dela (coop_skin.c p1_last_slot: logo atrás do último sprite do Mickey na OAM exibida)

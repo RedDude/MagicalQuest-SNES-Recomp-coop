@@ -15,7 +15,7 @@
  * block ($20 a metatile row, 2 a metatile), +8 quarter of the metatile (bit 1
  * right half, bit 2 bottom half) }. A column ($01:C201) is $28 tiles down from
  * the tracker: metatile id = word [$7F:block + off] | $8000, tile = word
- * [$0B:id + quarter]. The left tracker is 2 columns left of the camera, the
+ * [bank:id + quarter], bank = record +$4C ($0B or $0E). The left tracker is 2 columns left of the camera, the
  * right one 34 to the right: only one column past the stock 256-px view.
  *
  * Every frame in a level, copies of the left/right trackers are stepped
@@ -76,30 +76,45 @@ static uint8_t s_orig[40 + 0x6C + 6];
 static void ws_activated(void) {}
 SNES_MOD_CONSTRUCTOR(register_ws_mod) { snes_mod_register_activation_plugin(WS_PKG, ws_activated); }
 
+/* Co-op split screen (coop.c) needs the widest field the 64-column tilemap
+ * allows: trackers 2 left / 34 right plus 13 columns each side = 63. */
+int MickeyCoopSplit(void);
+#define SPLIT_EXTRA 96
+
 static int ws_on(void)
 {
+    if (MickeyCoopSplit()) return 1;
     if (s_force >= 0) return s_force > 0;
     if (s_on < 0) s_on = snes_mod_runtime_feature_enabled_c(WS_PKG, "widescreen");
     return s_on;
 }
 
 static void on_spawn_init(CpuState *cpu, uint32_t pc);
+static void on_spawn_step(CpuState *cpu, uint32_t pc);
+static void on_cam_bounds(CpuState *cpu, uint32_t pc);
+static void on_stream(CpuState *cpu, uint32_t pc);
+static void on_player_clamp(CpuState *cpu, uint32_t pc);
 void MickeyWsOnRomLoaded(const uint8_t *rom, size_t size)
 {
     s_rom = rom; s_rom_size = size;
     const char *v = getenv("MQ_WS");
     if (v && *v) s_force = atoi(v) > WS_MAX ? WS_MAX : atoi(v);
-    if (ws_on()) {
-        interp_bridge_add_pre_opcode_hook(0x02F1B0u, on_spawn_init);
-        fprintf(stderr, "widescreen: enabled\n");
-    }
+    /* run-time checks inside (split may turn the field on later) */
+    interp_bridge_add_pre_opcode_hook(0x01C57Au, on_cam_bounds);
+    interp_bridge_add_pre_opcode_hook(0x01C119u, on_stream);
+    interp_bridge_add_pre_opcode_hook(0x01E500u, on_player_clamp);
+    /* always: co-op split turns the wide field on after load (checks s_extra) */
+    interp_bridge_add_pre_opcode_hook(0x02F1B0u, on_spawn_init);
+    interp_bridge_add_pre_opcode_hook(0x02F21Du, on_spawn_step);
+    if (ws_on()) fprintf(stderr, "widescreen: enabled\n");
 }
 
 /* prepare_frame: the frame width for this window. */
 int MickeyWsFrameWidth(int drawable_w, int drawable_h)
 {
     int extra = 0;
-    if (s_force >= 0) extra = s_force;
+    if (MickeyCoopSplit()) extra = SPLIT_EXTRA;
+    else if (s_force >= 0) extra = s_force;
     else if (ws_on() && drawable_w > 0 && drawable_h > 0) {
         /* 224 lines of 8:7 pixels: width in pixels = 224 * aspect * 7/8 */
         double w = 224.0 * drawable_w / drawable_h * 7.0 / 8.0;
@@ -118,12 +133,15 @@ int MickeyWsExtra(void) { return s_level ? s_extra : 0; }
 static uint16_t rd16(uint32_t a) { return (uint16_t)(g_ram[a] | g_ram[a + 1] << 8); }
 
 /* A level is up when the BG3 HUD buffer ($7E:D800, $40 bytes a row) has the
- * stock face (row 1, col 18) or the co-op HUD's frame (row 1, col 1). */
+ * stock face (row 1, col 18) or the co-op HUD's frame (row 1, P1's column). */
+int MickeyCoopHudP1Col(void);   /* src/coop.c */
 static int level_up(void)
 {
-    uint16_t stock = rd16(0xD800 + 0x40 + 18 * 2), coop = rd16(0xD800 + 0x40 + 1 * 2);
+    uint16_t stock = rd16(0xD800 + 0x40 + 18 * 2), coop = rd16(0xD800 + 0x40 + MickeyCoopHudP1Col() * 2);
     return stock == 0x206C || coop == 0x2064;
 }
+
+int MickeyWsLevelUp(void) { return level_up(); }   /* a level's HUD is up (debug_collision.c) */
 
 typedef struct { uint16_t vram, blk, off, quarter; } Tracker;
 
@@ -190,6 +208,21 @@ static void build_column(const Tracker *t0, uint32_t layer, int n)
     }
 }
 
+/* A layer's width in 256-px blocks: the level's (camera 0..$1D82 + 256)
+ * times the layer's scroll ratio to the main camera. 0 = not known yet. */
+int MickeyWsLayerBlocks(uint32_t layer)
+{
+    static int ratio256[2] = { 256, 0 };
+    int l = layer == LAYER0 ? 0 : 1;
+    int cam = rd16(0x1AF1), lc = rd16(layer + 0x3B), lc0 = rd16(LAYER0 + 0x3B);
+    if (l == 0) ratio256[0] = 256;
+    else if (lc0 >= 64) ratio256[1] = (int)((long)lc * 256 / lc0);
+    (void)cam;
+    if (!ratio256[l]) return 0;
+    long w = (long)(rd16(0x1D82) + 256) * ratio256[l] / 256;
+    return (int)((w + 255) / 256);
+}
+
 static void fill_margins(int extra)
 {
     int cols = (extra + 7) / 8 + 1;          /* past the trackers' own column */
@@ -202,9 +235,143 @@ static void fill_margins(int extra)
         tr_load(&t, layer + 0x0A);              /* right */
         for (int k = 0; k <= cols; k++) { build_column(&t, layer, n); step_right(&t); }
         tr_load(&t, layer + 0x00);              /* left */
-        for (int k = 0; k <= cols; k++) { build_column(&t, layer, n); step_left(&t); }
+        /* Columns left of the layer's world x 0 (a parallax layer moves
+         * slower than the camera kept inside the level, so its margin can
+         * reach past its start): taken from its other end, wrapped. */
+        int wx = (rd16(layer + 0x3B) - 16) & ~7;   /* the left tracker's column */
+        int wb = MickeyWsLayerBlocks(layer);
+        for (int k = 0; k <= cols; k++) {
+            if (wx >= 0 || layer == LAYER0) build_column(&t, layer, n);   /* main layer: margins past x 0 are blanked */
+            else if (wb > 0) { Tracker e2 = t; e2.blk = (uint16_t)(e2.blk + 2 * wb); build_column(&e2, layer, n); }
+            step_left(&t);
+            wx -= 8;
+        }
     }
 }
+
+static void tr_save(const Tracker *t, uint32_t a)
+{
+    g_ram[a] = (uint8_t)t->vram; g_ram[a + 1] = (uint8_t)(t->vram >> 8);
+    g_ram[a + 2] = (uint8_t)t->blk; g_ram[a + 3] = (uint8_t)(t->blk >> 8);
+    g_ram[a + 4] = (uint8_t)t->off; g_ram[a + 5] = (uint8_t)(t->off >> 8);
+    g_ram[a + 8] = (uint8_t)t->quarter; g_ram[a + 9] = (uint8_t)(t->quarter >> 8);
+}
+
+/* One 8-px row down / up (the column build's own step, $01:C201). */
+static void step_down(Tracker *t)
+{
+    int row = (t->vram >> 5) & 31;
+    t->vram = (uint16_t)((t->vram & ~0x03E0) | ((row + 1) & 31) << 5);
+    t->quarter ^= 4;
+    if (t->quarter & 4) return;
+    t->off = (uint16_t)((t->off + 0x20) & 0x1FE);
+    if (t->off < 0x20) t->blk += 0x20;
+}
+static void step_up(Tracker *t)
+{
+    int row = (t->vram >> 5) & 31;
+    t->vram = (uint16_t)((t->vram & ~0x03E0) | ((row - 1) & 31) << 5);
+    t->quarter ^= 4;
+    if (!(t->quarter & 4)) return;
+    if (t->off < 0x20) t->blk -= 0x20;
+    t->off = (uint16_t)((t->off - 0x20) & 0x1FE);
+}
+
+/* $01:C119, the layers' streaming: it moves each layer's edge trackers one
+ * 8-px column/row a frame toward the layer's camera (+$3B/+$3F; +$34/+$36 =
+ * where it has streamed to). The stock camera moves at most a few px a
+ * frame, but co-op can jump it (the split screen's camera takes P2's place
+ * when P1 goes down): the game would then sweep the whole way, a column a
+ * frame, over the visible map (a "wave" of wrong tiles). Instead the trackers
+ * are moved to the new camera at once and the whole map is rebuilt there. */
+#define JUMP_MIN 16
+static int s_jumped;
+static int s_clamp;                  /* level start: put the camera in bounds once the layers are up */
+static int s_realign;                /* a state was loaded: check the trackers once */
+static int s_respawn;                /* spawner edges are for another width: set them up again */
+void MickeyWsOnStateLoaded(void) { s_realign = 1; s_respawn = 1; }
+static void on_stream(CpuState *cpu, uint32_t pc)
+{
+    (void)cpu; (void)pc;
+    if (!g_ppu || !s_rom) return;
+    int moved = 0;
+    /* Level start: the game laid both layers out for camera 0 (world and
+     * VRAM agree). Move the camera now; the jump below moves the trackers
+     * and rebuilds the map, and the background's camera follows the main
+     * one as $01:C59F does once play starts (modes 0 and 8: half speed). */
+    if (s_clamp && g_ram[LAYER0 + 0x4F] && rd16(LAYER0 + 0x00)) {
+        s_clamp = 0;
+        on_cam_bounds(cpu, pc);
+        uint8_t mode = g_ram[0x03F7];
+        uint16_t bx = rd16(0x1AF1);
+        if (mode == 0 || mode == 8) bx >>= 1;
+        g_ram[0x1C47] = (uint8_t)bx; g_ram[0x1C48] = (uint8_t)(bx >> 8);
+    }
+    for (int l = 0; l < 2; l++) {
+        uint32_t layer = LAYER0 + (uint32_t)l * LAYER_SZ;
+        if (!g_ram[layer + 0x4F]) continue;
+        /* The tilemap must hold world column c at VRAM column c & 63 (the
+         * PPU scrolls by the camera): the left tracker is 2 columns left of
+         * where the layer has streamed to. A state saved while that was off
+         * (an early camera clamp used to shift it) is put right here. */
+        if (s_realign) {
+            Tracker t0;
+            tr_load(&t0, layer + 0x00);
+            int want = (rd16(layer + 0x34) / 8 - 2) & 63;
+            int have = (t0.vram & 31) | ((t0.vram >> 10) & 1) << 5;
+            int d = (want - have) & 63;
+            if (d) {
+                for (int k = 0; k < 4; k++) {
+                    uint32_t a = layer + (uint32_t)k * 10;
+                    uint16_t v = rd16(a);
+                    int c = (((v & 31) | ((v >> 10) & 1) << 5) + d) & 63;
+                    v = (uint16_t)((v & ~0x041F) | (c & 31) | (c >> 5) << 10);
+                    g_ram[a] = (uint8_t)v; g_ram[a + 1] = (uint8_t)(v >> 8);
+                }
+                int n = rd16(layer + 0x28);
+                if (n > 0 && n <= 32) {
+                    tr_load(&t0, layer + 0x00);
+                    for (int k = 0; k < 38; k++) { build_column(&t0, layer, n); step_right(&t0); }
+                    moved = 1;
+                }
+            }
+        }
+        int dx = (int16_t)(rd16(layer + 0x3B) - rd16(layer + 0x34));
+        int dy = (int16_t)(rd16(layer + 0x3F) - rd16(layer + 0x36));
+        /* horizontal only: the game streams rows itself (a vertical jump
+         * rebuilt from the trackers broke the map under READY's fall) */
+        (void)dy;
+        if (dx < JUMP_MIN && dx > -JUMP_MIN) continue;
+        int nx = dx / 8, ny = 0;
+        if (nx > 200 || nx < -200 || ny > 200 || ny < -200) continue;   /* not a sane jump */
+        for (int k = 0; k < 4; k++) {
+            Tracker t;
+            tr_load(&t, layer + (uint32_t)k * 10);
+            for (int i = 0; i < nx; i++) step_right(&t);
+            for (int i = 0; i > nx; i--) step_left(&t);
+            for (int i = 0; i < ny; i++) step_down(&t);
+            for (int i = 0; i > ny; i--) step_up(&t);
+            tr_save(&t, layer + (uint32_t)k * 10);
+        }
+        int sx = rd16(layer + 0x34) + nx * 8, sy = rd16(layer + 0x36) + ny * 8;
+        g_ram[layer + 0x34] = (uint8_t)sx; g_ram[layer + 0x35] = (uint8_t)(sx >> 8);
+        g_ram[layer + 0x36] = (uint8_t)sy; g_ram[layer + 0x37] = (uint8_t)(sy >> 8);
+        /* the view: from the left tracker, 2 + 32 + 2 columns */
+        int n = rd16(layer + 0x28);
+        if (n <= 0 || n > 32) continue;
+        Tracker t;
+        tr_load(&t, layer + 0x00);
+        for (int k = 0; k < 38; k++) { build_column(&t, layer, n); step_right(&t); }
+        moved = 1;
+    }
+    s_realign = 0;
+    if (moved && s_extra > 0) fill_margins(s_extra);
+    if (moved) s_jumped = 1;
+}
+
+/* draw_frame: 1 once after a frame whose camera jumped (its sprites and the
+ * PPU's picture are still half the old place's): show the last one again. */
+int MickeyWsTakeJump(void) { int j = s_jumped; s_jumped = 0; return j; }
 
 static int r16(const uint8_t *r, size_t o) { return r[o] | r[o + 1] << 8; }
 static void w16(uint8_t *r, size_t o, int v) { r[o] = (uint8_t)v; r[o + 1] = (uint8_t)(v >> 8); }
@@ -233,6 +400,7 @@ static void patch_tables(int m)
         s_orig[CULL_LEN + RANGE_LEN + 5] = r[SP_VCOUNT];
     }
     if (s_patched == -2) return;
+    if (s_patched >= 0) s_respawn = 1;            /* width changed in play: edges too */
     s_patched = m;
     memcpy(r + CULL_OFF, s_orig, CULL_LEN);
     memcpy(r + RANGE_OFF, s_orig + CULL_LEN, RANGE_LEN);
@@ -263,9 +431,67 @@ static void on_spawn_init(CpuState *cpu, uint32_t pc)
 {
     (void)cpu; (void)pc;
     if (s_extra <= 0) return;
+    /* the camera is put in bounds once the layers are up (on_stream), so
+     * READY already shows the wide field */
+    s_clamp = 1;
     uint16_t cx = (uint16_t)(rd16(0x1AF1) + 0x80), cy = (uint16_t)(rd16(0x1AF5) + 0x80);
     g_ram[0x1DBC] = (uint8_t)cx; g_ram[0x1DBD] = (uint8_t)(cx >> 8);
     g_ram[0x1DBE] = (uint8_t)cy; g_ram[0x1DBF] = (uint8_t)(cy >> 8);
+}
+
+/* $01:C57A, right after the game clamps the camera X to 0..$1D82 ($01:C565):
+ * the wide picture shows camera - m .. camera + 256 + m, so keep the camera
+ * m px inside each end, or the margins show the level's unbuilt edges (1-1's
+ * left side). A level narrower than the field is centred. Boss arenas
+ * ($1D8D, scroll frozen) are left alone. */
+static void on_cam_bounds(CpuState *cpu, uint32_t pc)
+{
+    (void)cpu; (void)pc;
+    int m = s_extra;
+    if (m <= 0 || g_ram[0x1D8D]) return;   /* not s_level: from the level's first frame */
+    int cam = rd16(0x1AF1), cmax = rd16(0x1D82);
+    if (cmax >= 2 * m) { if (cam < m) cam = m; if (cam > cmax - m) cam = cmax - m; }
+    else cam = cmax / 2;
+    if (cam == rd16(0x1AF1)) return;
+    g_ram[0x1AF1] = (uint8_t)cam; g_ram[0x1AF2] = (uint8_t)(cam >> 8);
+    if (g_ppu && s_rom) fill_margins(m);       /* the jump: no garbage this frame */
+}
+
+/* $01:E500: the player is held inside the stock view, camera + 16 .. + 240
+ * (X = $1995; 0 = the normal case). With the camera kept m px inside the
+ * level, he would never reach its first/last m px: hold him in the wide
+ * view instead, never past the level's ends. D = the player's record.
+ * Split screen has its own (coop.c). */
+static void on_player_clamp(CpuState *cpu, uint32_t pc)
+{
+    (void)pc;
+    int m = s_extra;
+    if (m <= 0 || MickeyCoopSplit() || g_ram[0x1995] || g_ram[0x1996] || g_ram[0x1D8D]) return;
+    int cam = rd16(0x1AF1), cmax = rd16(0x1D82);
+    int lo = cam + 16 - m, hi = cam + 240 + m;
+    if (lo < 16) lo = 16;
+    if (hi > cmax + 240) hi = cmax + 240;
+    uint32_t a = ((uint32_t)cpu->D + 0x0C) & 0xFFFF;
+    int x = rd16(a);
+    if (x < lo) x = lo; else if (x > hi) x = hi;
+    g_ram[a] = (uint8_t)x; g_ram[a + 1] = (uint8_t)(x >> 8);
+    interp_bridge_pre_opcode_redirect(0x01E51Du);   /* SEP #$20 : RTS */
+}
+
+/* $02:F21D, the spawner's step (once a frame): it keeps the window's edge
+ * buckets in RAM ($1F6E/$1F70), set from the camera only at the level's
+ * set-up ($02:F1B0) with the widths above. A saved state (or a window
+ * resized in play) keeps the edges of the width it was made with, so a
+ * 4:3 state spawns objects at camera + 256..320, inside the wide view.
+ * Then run the set-up instead (same entry/exit: RTL): it puts the edges
+ * at the current width and spawns what lies between; objects that are
+ * already out are skipped by their flag ($7E:C700). */
+static void on_spawn_step(CpuState *cpu, uint32_t pc)
+{
+    (void)cpu; (void)pc;
+    if (!s_respawn) return;
+    s_respawn = 0;
+    interp_bridge_pre_opcode_redirect(0x02F1B0u);
 }
 
 /* Before each frame. */
@@ -276,15 +502,29 @@ void MickeyWsBeforeFrame(void)
     if (s_level && g_ppu && s_rom) fill_margins(s_extra);
 }
 
-/* draw_frame: black margins outside a level. Returns 1 if it touched dst. */
+/* draw_frame: black margins outside a level, and in a level the columns
+ * past its ends (the camera is not kept inside yet, e.g. 1-1's "READY"
+ * before the camera code runs: there the margin would show wrapped tiles).
+ * Returns 1 if it touched dst (dst NULL: would it). */
 int MickeyWsBlankMargins(uint8_t *dst, size_t pitch, int fw, int fh)
 {
-    if (s_level || fw <= 256) return 0;
+    if (fw <= 256) return 0;
+    int m = (fw - 256) / 2, l = m, r = m;
+    if (s_level) {
+        /* the main layer's camera: what the picture was drawn from ($1AF1
+         * can be ahead of it, e.g. moved by on_cam_bounds before streaming) */
+        int cam = rd16(LAYER0 + 0x3B), cmax = rd16(0x1D82);
+        l = m - cam;                               /* world x < 0 */
+        r = cam + m - cmax;                        /* world x > cmax + 256 */
+        if (l < 0) l = 0; if (l > m) l = m;
+        if (r < 0) r = 0; if (r > m) r = m;
+        if (g_ram[0x1D8D]) l = r = 0;             /* boss arenas: as before */
+        if (!l && !r) return 0;
+    }
     if (!dst) return 1;
-    int m = (fw - 256) / 2;
     for (int y = 0; y < fh; y++) {
-        memset(dst + (size_t)y * pitch, 0, (size_t)m * 4);
-        memset(dst + (size_t)y * pitch + (size_t)(fw - m) * 4, 0, (size_t)m * 4);
+        memset(dst + (size_t)y * pitch, 0, (size_t)l * 4);
+        memset(dst + (size_t)y * pitch + (size_t)(fw - r) * 4, 0, (size_t)r * 4);
     }
     return 1;
 }

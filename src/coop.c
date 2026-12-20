@@ -28,6 +28,32 @@
 #include "common_rtl.h"
 #include "snes/interp_bridge.h"
 #include "mod_runtime.h"
+#include "cpu_state.h"
+
+/* ---- Free passes ---------------------------------------------------------
+ * The extra passes co-op runs on the emulated CPU (P2's sprite build and
+ * spawner pass for her split view, P2's own turn) cost SNES cycles that the
+ * real game never had: past the field's budget the game lags every other
+ * frame (30 fps, and slower with more objects). The split view's passes are
+ * a host addition, like a second PPU, so their clocks are taken back: the
+ * beam does not see them. MQ_COOP_CYC=1 prints what each pass cost. */
+enum { FP_BUILD2, FP_SPAWN2, FP_P2, FP_N };
+static uint64_t s_fp_t0[FP_N], s_fp_sum[FP_N];
+static void fp_begin(int k) { s_fp_t0[k] = g_cpu.master_cycles; }
+static void fp_end(int k, int refund)
+{
+    uint64_t d = g_cpu.master_cycles > s_fp_t0[k] ? g_cpu.master_cycles - s_fp_t0[k] : 0;
+    s_fp_sum[k] += d;
+    if (refund && g_cpu.master_cycles >= d) g_cpu.master_cycles -= d;
+}
+void MickeyCoopCycReport(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("MQ_COOP_CYC"); on = v && *v == '1'; }
+    if (on) fprintf(stderr, "cyc f=%u build2=%llu spawn2=%llu p2=%llu (field %u)\n", snes_frame_counter,
+                    (unsigned long long)s_fp_sum[0], (unsigned long long)s_fp_sum[1], (unsigned long long)s_fp_sum[2], 357368u);
+    memset(s_fp_sum, 0, sizeof s_fp_sum);
+}
 
 #define REC        0x0490u
 #define REC_LEN    0x50u
@@ -43,6 +69,8 @@
 #define CO_L2RESET (CO_BASE + 0xEC)    /* 1 = P2's lives restart from P1's (new game, continue) */
 #define CO_HOLD2   (CO_BASE + 0xED)    /* 1 while P2's carried object is placed */
 #define CO_FINAL2  (CO_BASE + 0xEE)
+#define CO_GRACE   (CO_BASE + 0xAC)    /* frames left with no distance balloon (after a pop) */
+#define CO_SOFT    (CO_BASE + 0xEF)    /* bit p = player p's balloon is a distance one: no life, no refill */
 #define CO_EPAD    (CO_BASE + 0x78)    /* P1's $02D0-$02D9 while P2 has an object's turn */    /* 1 = P2 died last: the stock end takes her life */
 
 /* Per-player status, swapped in for P2's pass so each player has his own:
@@ -78,6 +106,7 @@ static int s_trace;
 static int s_coop_on;
 /* Cheat menu (src/cheats.c): P2 reads P1's pad instead of her own. */
 int g_mickey_mirror_input;
+static int s_spawn2;                   /* 1 while P2's spawn pass runs (split) */
 static int s_in_level;                 /* the level HUD is up (set each frame) */
 static uint8_t s_shadow[0x2000];
 
@@ -131,7 +160,10 @@ static void swap_pstate(void)
     memcpy(g_ram + CO_PSTATE, t, PSTATE_LEN);
 }
 
-static void swap_p2_context(void);
+static void swap_p2_context_(void);
+static int s_dbgpos = -1;
+#define DBGPOS(tag) do { if (s_dbgpos < 0) s_dbgpos = getenv("MQ_DBG_POS") != 0; if (s_dbgpos) fprintf(stderr, "pos f=%u %-10s inp2=%d REC %04X,%04X pc%02X%04X | CO %04X,%04X pc%02X%04X\n", snes_frame_counter, tag, g_ram[CO_INP2], rd16(REC+0x0C), rd16(REC+0x0F), g_ram[REC+5], rd16(REC+3), rd16(CO_REC+0x0C), rd16(CO_REC+0x0F), g_ram[CO_REC+5], rd16(CO_REC+3)); if (s_dbgpos) fprintf(stderr, "      last %04X,%04X\n", rd16(0x197E), rd16(0x1981)); } while (0)
+#define swap_p2_context() do { DBGPOS("swapctx"); fprintf(s_dbgpos?stderr:stdout, s_dbgpos?"   @line %d\n":"", __LINE__); swap_p2_context_(); } while (0)
 static void swap_hook(void);
 static void swap_lives(void)
 {
@@ -375,6 +407,7 @@ static void death_reset(void)
     g_ram[CO_CAM + 4] = 0;
     g_ram[CO_FINAL2] = 0;
     g_ram[CO_HOLD2] = 0;
+    g_ram[CO_SOFT] = 0;
 }
 
 /* $01:DF1D: hearts ran out. Decide what this death is. */
@@ -401,6 +434,7 @@ static void on_death(CpuState *cpu, uint32_t pc24)
 static void park(int p);
 static void on_pit(CpuState *cpu, uint32_t pc24)
 {
+    DBGPOS("pit");
     (void)cpu; (void)pc24;
     if (!s_coop_on || !g_ram[CO_ACTIVE]) return;
     int p = cur_player();
@@ -519,7 +553,7 @@ static void on_new_game(CpuState *c, uint32_t pc) { (void)c; (void)pc; g_ram[CO_
 static void on_hold(CpuState *c, uint32_t pc)
 {
     (void)c; (void)pc;
-    if (!s_coop_on) return;
+    if (!s_coop_on || s_spawn2) return;
     if (g_ram[CO_HOLD2]) { swap_p2_context(); g_ram[CO_HOLD2] = 0; return; }
     if (!g_ram[CO_ACTIVE] || !g_ram[CO_G2 + 0x10 + 0x11] || pl(1)[PL_PARKED]) return;   /* P2's $1961 */
     swap_p2_context();
@@ -588,6 +622,7 @@ static void on_gameover(CpuState *c, uint32_t pc) { (void)c; (void)pc; if (s_coo
 /* Parked coroutine, once per pass of its player. */
 static void on_parked(CpuState *cpu, uint32_t pc24)
 {
+    DBGPOS("parked");
     (void)cpu; (void)pc24;
     int p = cur_player();
     uint8_t *s = pl(p);
@@ -629,7 +664,7 @@ static void on_parked(CpuState *cpu, uint32_t pc24)
         wr16(CO_PL(p) + PL_BY, (uint16_t)(camy + 72));
         wr16(CO_PL(p) + PL_TIMER, 0);
         s[PL_PHASE] = PH_BALLOON;
-        if (g_ram[CO_MUSIC]) queue_sound(g_ram[CO_MUSIC]);   /* after the jingle */
+        if (g_ram[CO_MUSIC] && !(g_ram[CO_SOFT] >> p & 1)) queue_sound(g_ram[CO_MUSIC]);   /* after the jingle */
         fprintf(stderr, "coop: P%d balloon\n", p + 1);
     }
     /* Balloon: the pad of the player whose pass this is is in $02D0. */
@@ -642,26 +677,35 @@ static void on_parked(CpuState *cpu, uint32_t pc24)
     if (held & 0x0800) by--;
     if (held & 0x0400) by++;
     if (!(t & 31)) by += (t & 32) ? 1 : -1;           /* gentle bob */
-    if (bx < camx + 16 - MickeyWsExtra()) bx = camx + 16 - MickeyWsExtra();
-    if (bx > camx + 240 + MickeyWsExtra()) bx = camx + 240 + MickeyWsExtra();
+    /* inside the split screen's "too far" edges (split_far), with room */
+    if (bx < camx + 32 - MickeyWsExtra()) bx = camx + 32 - MickeyWsExtra();
+    if (bx > camx + 224 + MickeyWsExtra()) bx = camx + 224 + MickeyWsExtra();
     if (by < camy + 56) by = camy + 56;
     if (by > camy + 200) by = camy + 200;
     wr16(CO_PL(p) + PL_BX, (uint16_t)bx);
     wr16(CO_PL(p) + PL_BY, (uint16_t)by);
     wr16(REC + 0x0C, (uint16_t)bx);
     wr16(REC + 0x0F, (uint16_t)by);
-    g_ram[REC + 0x08] |= 0x18;                          /* shown, untouchable */
+    /* hidden (the balloon with his face stands in), untouchable */
+    g_ram[REC + 0x08] = (uint8_t)((g_ram[REC + 0x08] & ~0x08) | 0x10);
     int pop = (t >= BALLOON_MIN && (pressed & 0xC0C0)) || t >= BALLOON_MAX;
     if (!pop) return;
     /* Pop: full hearts, no fall speed, and the game's own end of a hit
      * (invincibility bit + $033F, blinking) puts him back in control. */
-    g_ram[0x02B1] = g_ram[0x02B0] ? g_ram[0x02B0] : 3;
+    if (!(g_ram[CO_SOFT] >> p & 1)) g_ram[0x02B1] = g_ram[0x02B0] ? g_ram[0x02B0] : 3;
+    g_ram[CO_SOFT] &= (uint8_t)~(1u << p);
+    g_ram[CO_GRACE] = 120;                               /* time to land and catch up */
     for (int i = 0x19; i <= 0x20; i++) g_ram[REC + i] = 0;
+    g_ram[REC + 0x08] |= 0x18;                            /* shown again (still untouchable) */
     s[PL_PHASE] = PH_ALIVE;
     s[PL_PARKED] = 0;
     fprintf(stderr, "coop: P%d back\n", p + 1);
     redirect(0x01DEE4);
 }
+
+static int s_split;
+static int s_maxdist = -1, s_maxdist_ws = -1; /* shared screen: max px between players (4:3 / widescreen); <=0 = the screen width */
+static int split_far(int lo, int hi);
 
 /* Before the passes: notice a parked player the game took back itself
  * (level end, cutscene), and keep the players inside the screen. */
@@ -683,11 +727,28 @@ static void death_frame(void)
     if (alive(0) && alive(1) && s_in_level) {
         int e = MickeyWsExtra();
         int lo = rd16(0x1AF1) + 12 - e, hi = rd16(0x1AF1) + 244 + e;
+        if (s_split) { split_far(lo, hi); return; }   /* split: P2 is free of P1's screen */
         for (int p = 0; p < 2; p++) {
             uint32_t r = p ? CO_REC : REC;
             int x = rd16(r + 0x0C);
             if (x < lo) wr16(r + 0x0C, (uint16_t)lo);
             else if (x > hi) wr16(r + 0x0C, (uint16_t)hi);
+        }
+        /* Leash (options "maxdist" / "maxdist_ws", MQ_COOP_DIST): at most
+         * that many px apart horizontally; the one walking away is held by
+         * the other. 4:3 and widescreen have their own value; <= 0 means
+         * the screen width (hi - lo), which the clamp above already gives. */
+        {
+            int md = e ? s_maxdist_ws : s_maxdist;
+            if (md > hi - lo) md = 0;
+            if (md > 0 && !g_ram[0x1D8D]) {
+                for (int p = 0; p < 2; p++) {
+                    uint32_t r = p ? CO_REC : REC, o = p ? REC : CO_REC;
+                    int x = rd16(r + 0x0C), ox = rd16(o + 0x0C);
+                    if (x > ox + md) wr16(r + 0x0C, (uint16_t)(ox + md));
+                    else if (x < ox - md) wr16(r + 0x0C, (uint16_t)(ox - md));
+                }
+            }
         }
     }
 }
@@ -707,7 +768,8 @@ static void death_frame(void)
 #define CO_OWNER1  (CO_G2 + 0x84)       /* 4 bytes, bit n = slot n is P1's */
 #define CO_SNAP    (CO_G2 + 0x90)       /* 32 bytes, slot states before a player pass */
 
-static void swap_p2_context(void)
+static void swap_p2_context_(void);
+static void swap_p2_context_(void)
 {
     swap_record();
     swap_pstate();
@@ -747,6 +809,7 @@ static int dist(uint32_t rec, const uint8_t *e)
  * tiles and palette (captured from the ROM), in the same OAM slot. */
 #include "snes/ppu.h"
 void MickeyCoopFxObjects(const PpuExtraObject *o, size_t n);   /* coop_skin.c */
+int MickeyCoopSkinP2Cam(const PpuExtraObject *o, int *cx, int *cy);   /* coop_skin.c */
 #define FX_MAX     64
 #define FX_SEGS    32
 static struct { uint16_t x0, x1; uint8_t costume; } s_fx_seg[FX_SEGS];
@@ -755,7 +818,8 @@ static uint16_t s_fx_d, s_fx_x;
 static PpuExtraObject s_fx_obj[FX_MAX];
 static uint16_t s_fx_px[FX_MAX][32 * 32];
 
-static void on_build_start(CpuState *c, uint32_t pc) { (void)c; (void)pc; s_fx_nseg = 0; }
+static int s_build2;                   /* 1 while the sprite build runs again for P2's view */
+static void on_build_start(CpuState *c, uint32_t pc) { (void)c; (void)pc; if (!s_build2) s_fx_nseg = 0; }
 /* Sprites [x0, x1) of the buffer belong to P2: redraw them with her costume. */
 static void fx_add_seg(uint16_t x0, uint16_t x1)
 {
@@ -770,6 +834,7 @@ static void on_obj_draw(CpuState *c, uint32_t pc) { (void)pc; s_fx_d = c->D; s_f
 static void on_obj_drawn(CpuState *c, uint32_t pc)
 {
     (void)pc;
+    if (s_build2) return;
     if (!s_coop_on || !s_fx_ok || !g_ram[CO_ACTIVE] || s_fx_nseg >= FX_SEGS) return;
     uint16_t d = s_fx_d;
     if (d < 0x04E0 || d >= 0x0E90 || (d - 0x0490) % 0x50 || c->X <= s_fx_x) return;
@@ -824,6 +889,7 @@ static uint16_t fx_word(int c, unsigned a)
 static void on_build_end(CpuState *cpu, uint32_t pc)
 {
     (void)cpu; (void)pc;
+    if (s_build2) return;
     static const uint8_t sizes[8][2] = { {8,16},{8,32},{8,64},{16,32},{16,64},{32,64},{16,32},{16,32} };
     int n = 0;
     if (!g_ppu) { s_fx_nseg = 0; return; }
@@ -996,6 +1062,689 @@ static void ev_frame(void)
     g_ram[CO_EV] = 0;
 }
 
+/* ---- Split screen (option "split") -------------------------------------
+ * The field is SPLIT_EXTRA px wider each side (widescreen.c), the camera
+ * keeps the midpoint, and the frame is shown as two halves, one per player,
+ * once they are more than half a frame apart. A player who would be pushed
+ * out of the field (the partner ran ahead), or who is more than SPLIT_VLIM
+ * below the partner, becomes a balloon at once: no life lost, hearts kept,
+ * the music keeps playing. Runs between frames: REC = P1, CO_REC = P2. */
+#define SPLIT_VLIM 180
+static int s_vlim = SPLIT_VLIM;            /* MQ_COOP_VLIM */
+static int s_split_view, s_split_a, s_split_b;   /* on, left/right player's screen x */
+#define CO_PREV    (CO_BASE + 0xA0)    /* last frame's x, y of P1 then P2 (in the unused swap scratch) */
+int MickeyCoopSplit(void) { return s_coop_on && s_split; }
+
+/* Can player p be taken out of play right now without breaking anything? */
+static int balloon_safe(int p)
+{
+    if (!alive(p) || pl(p)[PL_PARKED] || g_ram[CO_EV] || g_ram[CO_HELD] || g_ram[0x0383]) return 0;
+    if (g_ram[0x1D8D]) return 0;                                    /* boss arena */
+    if (p == 0)
+        return g_ram[0x02B1] && !g_ram[0x1957] && !g_ram[0x1961] && !g_ram[0x0E40] &&
+               g_ram[COSTUME] == g_ram[COSTUME + 1];
+    return g_ram[CO_PSTATE + 1] && !g_ram[CO_G2 + 0x17] && !g_ram[CO_G2 + 0x21] && !g_ram[CO_HOOK2] &&
+           g_ram[CO_PSTATE + 3] == g_ram[CO_PSTATE + 4];
+}
+
+static void distance_balloon(int p)
+{
+    uint32_t r = p ? CO_REC : REC;
+    wr16(r + 0x03, (uint16_t)PARK_PC);
+    g_ram[r + 0x05] = (uint8_t)(PARK_PC >> 16);
+    g_ram[r + 0x08] = (uint8_t)((g_ram[r + 0x08] & ~0x08) | 0x10);   /* hidden, untouchable */
+    for (int i = 0x19; i <= 0x20; i++) g_ram[r + i] = 0;
+    if (p) g_ram[CO_G2 + 0x70] = 0; else g_ram[0x0344] = 0;        /* "being hit" */
+    pl(p)[PL_PARKED] = 1;
+    pl(p)[PL_PHASE] = PH_WAIT;
+    wr16(CO_PL(p) + PL_TIMER, 1);                                  /* balloon on his next pass */
+    g_ram[CO_SOFT] |= (uint8_t)(1u << p);
+    fprintf(stderr, "coop: P%d too far, balloon\n", p + 1);
+}
+
+static int s_dist_balloon;                 /* MQ_COOP_DBALLOON=1: distance balloon on (off for now) */
+static int split_far(int lo, int hi)
+{
+    if (!s_dist_balloon) return 0;
+    int x0 = rd16(REC + 0x0C), x1 = rd16(CO_REC + 0x0C);
+    int y0 = rd16(REC + 0x0F), y1 = rd16(CO_REC + 0x0F);
+    /* at the edge the wide screen clamp ($01:E500, on_screen_clamp) holds
+     * them: camera + 16 - e .. camera + 240 + e */
+    int e = MickeyWsExtra(), cam = rd16(0x1AF1);
+    (void)lo; (void)hi;
+    lo = cam + 20 - e; hi = cam + 236 + e;
+    int out0 = x0 <= lo || x0 >= hi, out1 = x1 <= lo || x1 >= hi;
+    int victim = -1;
+    if (out0 != out1) victim = out0 ? 1 : 0;       /* the one still inside fell behind */
+    else if (out0) victim = 1;
+    else if (y0 - y1 > s_vlim || y1 - y0 > s_vlim) {
+        /* the one who moved less this frame fell behind (the other one is
+         * climbing or dropping ahead) */
+        victim = rd16(CO_PREV + 8) < rd16(CO_PREV + 10) ? 0 : 1;
+    }
+    if (victim < 0 || g_ram[CO_GRACE] || !balloon_safe(victim)) return 0;
+    distance_balloon(victim);
+    return 1;
+}
+
+/* ---- Second spawn camera (split screen) ---------------------------------
+ * The game spawns and keeps objects only around its one camera: spawn
+ * ($02:F21D, JSL at $01:84FA, once a frame) walks 32-px buckets
+ * ($7E:C500) toward the camera ($1AF1/$1AF5) with its state at
+ * $1F6A-$1F77, and the range test ($03:9213) kills an object whose distance
+ * to the camera centre ($1DBC/$1DBE) is past the class's pair at $00:CD02.
+ * In split mode a second, virtual camera follows P2: after the stock spawn
+ * the spawner runs again with that camera and its own state (redirect back
+ * to $01:84FA), and the range test also accepts objects near it. */
+#define SPAWN_ST   0x1F6Au                 /* $1F6A-$1F77 */
+#define SPAWN_LEN  14
+static int s_sp2_valid;
+static uint8_t s_sp2_state[SPAWN_LEN], s_sp1_state[SPAWN_LEN];
+static uint16_t s_sp1_cam[2];
+static int s_sp2_cam[2];                   /* P2's spawner camera, walks to cam2_pos */
+
+/* Still shown in his half of the split: alive, or dying but not yet fallen
+ * off the screen (parked at the end of the fall, $01:DF65). */
+static int in_view(int p)
+{
+    if (p == 1 && !g_ram[CO_ACTIVE]) return 0;
+    return pl(p)[PL_PHASE] <= PH_DYING && !pl(p)[PL_PARKED];
+}
+
+static int cam2_on(void)
+{
+    return s_coop_on && s_split && s_in_level && g_ram[CO_ACTIVE] && in_view(1);
+}
+
+static void cam2_pos(int *cx, int *cy)
+{
+    /* rec_of: during an object's turn that sees P2 (or P2's own pass) her
+     * record is the one in slot 0, and CO_REC holds P1's */
+    uint32_t r = rec_of(1);
+    int x = rd16(r + 0x0C) - 0x80, y = rd16(r + 0x0F) - 0x90;
+    int xm = rd16(0x1D82), ym = rd16(0x1D84), e = MickeyWsExtra();
+    /* the wide field shows camera - e .. camera + 256 + e: keep it inside */
+    if (xm >= 2 * e) { if (x > xm - e) x = xm - e; if (x < e) x = e; }
+    else x = xm / 2;
+    if (y > ym) y = ym; if (y < 0) y = 0;
+    *cx = x; *cy = y;
+}
+
+/* $01:84FE, after the stock spawn: run it once more for P2's camera. */
+static void on_spawn_done(CpuState *c, uint32_t pc)
+{
+    (void)c; (void)pc;
+    if (s_spawn2) {                        /* P2's pass done: P1's camera back */
+        memcpy(s_sp2_state, g_ram + SPAWN_ST, SPAWN_LEN);
+        memcpy(g_ram + SPAWN_ST, s_sp1_state, SPAWN_LEN);
+        wr16(0x1AF1, s_sp1_cam[0]); wr16(0x1AF5, s_sp1_cam[1]);
+        s_spawn2 = 0;
+        fp_end(FP_SPAWN2, 1);
+        return;
+    }
+    if (!cam2_on() || !s_split_view) { s_sp2_valid = 0; return; }   /* one view: P1's spawner sees her */
+    static int last_frame = -1;            /* once a frame (the hook can fire again here) */
+    if (last_frame == snes_frame_counter) return;
+    last_frame = snes_frame_counter;
+    memcpy(s_sp1_state, g_ram + SPAWN_ST, SPAWN_LEN);
+    s_sp1_cam[0] = rd16(0x1AF1); s_sp1_cam[1] = rd16(0x1AF5);
+    /* first time: start from P1's spawner, it walks 32 px a frame to P2 */
+    if (!s_sp2_valid) {
+        memcpy(s_sp2_state, s_sp1_state, SPAWN_LEN); s_sp2_valid = 1;
+        s_sp2_cam[0] = s_sp1_cam[0]; s_sp2_cam[1] = s_sp1_cam[1];
+    }
+    /* The spawner only fills the 64-px strips at its window's edges (the Y
+     * window is taken straight from $1AF5), so its camera must sweep: at most
+     * 32 px a frame each way, or what lies inside P2's view never spawns. */
+    int cx, cy;
+    cam2_pos(&cx, &cy);
+    for (int i = 0; i < 2; i++) {
+        int t = i ? cy : cx, d = t - s_sp2_cam[i];
+        if (d > 32) d = 32; if (d < -32) d = -32;
+        s_sp2_cam[i] += d;
+    }
+    cx = s_sp2_cam[0]; cy = s_sp2_cam[1];
+    memcpy(g_ram + SPAWN_ST, s_sp2_state, SPAWN_LEN);
+    wr16(0x1AF1, (uint16_t)cx); wr16(0x1AF5, (uint16_t)cy);
+    s_spawn2 = 1;
+    fp_begin(FP_SPAWN2);
+    redirect(0x0184FA);
+}
+
+/* $03:927D (X only, pairs at $00:CD5A) and $03:928F (Y only, $00:CD6A):
+ * same, the stock exits are $928C / $929E (SEP #$20 : RTS). */
+static void on_range_axis(CpuState *c, uint32_t pc)
+{
+    if (s_spawn2 || !s_sp2_valid || !cam2_on()) return;
+    int cx, cy, yax = pc == 0x03928Fu;
+    cam2_pos(&cx, &cy);
+    uint32_t x = c->X & 0xFF, d = c->D;
+    const uint8_t *t = g_rom + (yax ? 0x4D6A : 0x4D5A) + x;
+    uint16_t a = (uint16_t)(t[0] | t[1] << 8), b = (uint16_t)(t[2] | t[3] << 8);
+    uint16_t o = rd16(d + (yax ? 0x0F : 0x0C));
+    if ((uint16_t)((yax ? cy : cx) + 0x80 - o + a) >= b) return;
+    c->_flag_C = 0;
+    redirect(yax ? 0x03929Eu : 0x03928Cu);
+}
+
+/* $01:E1BA, pit test (fallen when y > camera y + $F8): P2 against her own
+ * camera. $01:E1C4 = SEP #$20 : RTS, carry clear = fallen. */
+static void on_pit_test(CpuState *c, uint32_t pc)
+{
+    (void)pc;
+    if (!g_ram[CO_INP2] || !cam2_on()) return;
+    int cx, cy;
+    cam2_pos(&cx, &cy);
+    c->_flag_C = (uint16_t)(cy + 0xF8) >= rd16(0x049F);
+    redirect(0x01E1C4);
+}
+
+static void dbg_kill(CpuState *c, uint32_t pc)
+{
+    uint16_t d = c->D, x = rd16(d + 0x0C), p2 = rd16(CO_REC + 0x0C);
+    if (d < 0x04E0 || d >= 0x0E90 || (x > p2 ? x - p2 : p2 - x) > 0x100) return;
+    uint16_t sp = c->S;
+    fprintf(stderr, "kill@%06X type=%02X x=%04X y=%04X f08=%04X stk=%02X%02X %02X%02X\n", pc, g_ram[d + 6], x, rd16(d + 0x0F), rd16(d + 8),
+            g_ram[sp + 2], g_ram[sp + 1], g_ram[sp + 4], g_ram[sp + 3]);
+}
+
+static void dbg_alloc(CpuState *c, uint32_t pc)
+{
+    if (!s_spawn2) return;
+    if (pc == 0x02F2ECu) { if ((c->X & 0xFF) >= 0x40) fprintf(stderr, "sp2 bucket %02X n=%d y22=%d win=%04X-%04X\n", c->X & 0xFF, g_ram[0xC500 + (c->X & 0xFF)], g_ram[0x22], rd16(0x1F6A), rd16(0x1F6C)); return; }
+    if (pc == 0x02F311u) { fprintf(stderr, "sp2   entry idx=%02X flag=%02X\n", c->X & 0xFF, g_ram[0x1C700 - 0x10000 + 0xC700 - 0xC700 + 0xC700 + (c->X & 0xFF) - 0xC700 + 0xC700] ); return; }
+    if (pc == 0x02F458u) fprintf(stderr, "sp2 alloc type=%02X free=%02X\n", c->A & 0xFF, g_ram[0x194A]);
+    else fprintf(stderr, "sp2 alloc FAIL free=%02X\n", g_ram[0x194A]);
+}
+
+/* $02:F1B0, a level's spawn set-up: P2's spawner starts over. */
+static void on_spawn_reset(CpuState *c, uint32_t pc) { (void)c; (void)pc; s_sp2_valid = 0; }
+
+/* $03:9213 (D = object, X = class pair offset): in range of P2's camera too.
+ * Out of range = carry set; $03:9210 is the stock in-range exit. */
+static void on_range(CpuState *c, uint32_t pc)
+{
+    (void)pc;
+    if (s_spawn2 || !s_sp2_valid || !cam2_on()) return;
+    int cx, cy;
+    cam2_pos(&cx, &cy);
+    uint32_t x = c->X & 0xFF, d = c->D;
+    uint16_t ox = rd16(d + 0x0C), oy = rd16(d + 0x0F);
+    const uint8_t *t = g_rom + 0x4D02 + x;   /* $00:CD02 + X */
+    uint16_t a0 = (uint16_t)(t[0] | t[1] << 8), b0 = (uint16_t)(t[2] | t[3] << 8);
+    uint16_t a1 = (uint16_t)(t[4] | t[5] << 8), b1 = (uint16_t)(t[6] | t[7] << 8);
+    if ((uint16_t)(cx + 0x80 - ox + a0) >= b0) return;
+    if ((uint16_t)(cy + 0x80 - oy + a1) >= b1) return;
+    c->_flag_C = 0;
+    redirect(0x039210);
+}
+
+/* The frame's two halves: latched before each frame, applied in draw_frame. */
+#define SPLIT_HUD_H 40                            /* the HUD's lines: drawn without BG3, HUD put back on top */
+static uint32_t *s_v1buf;                         /* P1's view without the HUD (lines < SPLIT_HUD_H) */
+static int s_v1ok, s_v1cx, s_v1cy;
+static uint8_t s_hudmask[1024 * SPLIT_HUD_H];   /* 1 = HUD pixel, from the last fresh P1 view */
+static int s_v2ok, s_v2w, s_v2dx, s_v2dy, s_v2sx;   /* P2's view (MickeyCoopView2Render) */
+static uint32_t *s_v2buf;
+static int mid_pass(void) { return g_ram[CO_INP2] || g_ram[CO_ESWAP] || s_spawn2 || s_build2; }
+static void split_frame(void)
+{
+    /* Not before both players have landed once in this level (1-1's drop
+     * from the sky): a player is settled when his y has not changed for
+     * SETTLE frames. */
+    static int settled, still[2], lasty[2];
+    /* A lag frame can end in the middle of P2's pass (or an object's turn
+     * that sees her, or her spawn pass): slot 0 and the camera are hers
+     * then. Keep the last frame's split as it was. */
+    if (mid_pass()) return;
+    if (!s_in_level) { settled = 0; still[0] = still[1] = 0; }
+    if (!settled && s_in_level) {
+        for (int p = 0; p < 2; p++) {
+            int y = rd16((p ? CO_REC : REC) + 0x0F);
+            still[p] = (alive(p) && y == lasty[p]) ? still[p] + 1 : 0;
+            lasty[p] = y;
+        }
+        if (still[0] >= 8 && still[1] >= 8) settled = 1;
+    }
+    if (!s_split || !s_in_level || !settled || !in_view(0) || !in_view(1)) { s_split_view = 0; return; }
+    int e = MickeyWsExtra();
+    /* P1 at his place in the game's frame; P2 in hers (P2's view) */
+    s_split_a = (int16_t)(rd16(REC + 0x0C) - rd16(0x1DB5));
+    s_split_b = (int16_t)(rd16(CO_REC + 0x0C) - rd16(0x1DB5));
+    int sx = s_split_b + e, sy = (int16_t)(rd16(CO_REC + 0x0F) - rd16(0x1DB9));
+    int fw = 256 + 2 * e, m = s_split_view ? 8 : 0;   /* hysteresis */
+    /* vertical: only when she is really off the screen (the HUD may cover
+     * her for a moment), not as soon as she stands a little higher */
+    int inside = sx > 24 + m && sx < fw - 24 - m && sy > 16 + m && sy < 216 - m;
+    s_split_view = !inside;
+}
+
+/* "!" over the head of a player about to be ballooned by distance: the
+ * partner is within SPLIT_WARN of the edge (split_far), or they are within
+ * SPLIT_WARN of the vertical limit (both). Field coords of the feet. */
+#define SPLIT_WARN 40
+static int s_warn[2], s_warn_x[2], s_warn_y[2], s_warn_t;
+static void split_warn_frame(void)
+{
+    s_warn[0] = s_warn[1] = 0;
+    s_warn_t++;
+    if (!s_dist_balloon) return;
+    if (!s_split || !s_in_level || !alive(0) || !alive(1) || g_ram[CO_EV] || g_ram[0x1D8D] || g_ram[CO_GRACE]) return;
+    int e = MickeyWsExtra(), cam = rd16(0x1AF1);
+    int lo = cam + 20 - e + SPLIT_WARN, hi = cam + 236 + e - SPLIT_WARN;
+    int x[2] = { rd16(REC + 0x0C), rd16(CO_REC + 0x0C) }, y[2] = { rd16(REC + 0x0F), rd16(CO_REC + 0x0F) };
+    for (int p = 0; p < 2; p++) {
+        int o = 1 - p;
+        if ((x[o] >= hi && x[p] < x[o]) || (x[o] <= lo && x[p] > x[o])) s_warn[p] = 1;
+        int dy = y[p] - y[o];
+        if (dy < 0) dy = -dy;
+        if (dy > s_vlim - SPLIT_WARN) s_warn[p] = 1;
+        s_warn_x[p] = (int16_t)(x[p] - rd16(0x1DB5)) + e;
+        s_warn_y[p] = (int16_t)(y[p] - rd16(0x1DB9));
+    }
+}
+
+static void put_px(uint8_t *dst, size_t pitch, int fw, int fh, int x, int y, uint32_t c)
+{
+    if (x < 0 || y < 0 || x >= fw || y >= fh) return;
+    ((uint32_t *)(dst + (size_t)y * pitch))[x] = c;
+}
+
+static void draw_warn(uint8_t *dst, size_t pitch, int fw, int fh)
+{
+    if ((s_warn_t >> 3) & 1) return;                       /* blink */
+    for (int p = 0; p < 2; p++) {
+        if (!s_warn[p]) continue;
+        int cx = s_warn_x[p], top = s_warn_y[p] - 52;
+        if (top < SPLIT_HUD_H + 2) top = SPLIT_HUD_H + 2;
+        /* 4x13 glyph: bar 9, gap 2, dot 2; 1-px black outline */
+        for (int yy = -1; yy <= 13; yy++)
+            for (int xx = -3; xx <= 2; xx++) put_px(dst, pitch, fw, fh, cx + xx, top + yy, 0xFF000000u);
+        for (int yy = 0; yy < 13; yy++) {
+            if (yy == 9 || yy == 10) {
+                for (int xx = -3; xx <= 2; xx++) put_px(dst, pitch, fw, fh, cx + xx, top + yy, 0xFF000000u);
+                continue;
+            }
+            for (int xx = -2; xx <= 1; xx++) put_px(dst, pitch, fw, fh, cx + xx, top + yy, 0xFFF8E820u);
+        }
+    }
+}
+
+int MickeyCoopSplitActive(void) { return s_split_view || s_warn[0] || s_warn[1]; }
+
+/* $01:E500: the player is held inside the stock view, camera + [$00:C78B+X]
+ * .. camera + [$00:C78D+X] (X = $1995; 0 = 16..240). With the wide field
+ * the players may use it all, but never past the level's ends (camera
+ * 0..$1D82, $01:C565). D = the player's record. */
+/* A camera lock ahead: a mid-boss controller waiting at $02:91DD (LDA $1AF1 /
+ * CMP $40) or a stage boss's controller (kind $6C, $03:E6B9). Only P1's camera
+ * ($1AF1) sets them off, so P2 must not walk past P1's screen meanwhile, or
+ * she skips the fight and can take the exit behind it. */
+static int s_lockwait_frame = -100;
+static void on_lock_wait(CpuState *c, uint32_t pc) { (void)c; (void)pc; s_lockwait_frame = snes_frame_counter; }
+static int lock_pending(void)
+{
+    if (g_ram[0x1D8D] || snes_frame_counter - s_lockwait_frame <= 2) return 1;
+    for (int n = 1; n < 31; n++) {
+        uint32_t b = 0x490 + 0x50 * n;
+        if (g_ram[b] && g_ram[b + 6] == 0x6C) return 1;
+    }
+    return 0;
+}
+
+static void on_screen_clamp(CpuState *cpu, uint32_t pc)
+{
+    (void)pc;
+    if (!s_split || g_ram[0x1995] || g_ram[0x1996]) return;
+    int e = MickeyWsExtra();
+    int cam = rd16(0x1AF1), cmax = rd16(0x1D82);
+    if (g_ram[CO_INP2]) {
+        /* P2 is free of P1's screen, but not of the level's ends, nor of
+         * P1's screen while a camera lock waits ahead */
+        int lo = 16, hi = cmax + 240;
+        if (lock_pending() && hi > cam + 240 + e) hi = cam + 240 + e;   /* not ahead of P1's screen */
+        uint32_t a = (uint32_t)cpu->D + 0x0C;
+        int x = rd16(a);
+        if (x < lo) wr16(a, (uint16_t)lo);
+        else if (x > hi) wr16(a, (uint16_t)hi);
+        redirect(0x01E51D);
+        return;
+    }
+    if (e <= 0) return;
+    int lo = cam + 16 - e, hi = cam + 240 + e;
+    if (lo < 16) lo = 16;
+    if (hi > cmax + 240) hi = cmax + 240;
+    uint32_t a = (uint32_t)cpu->D + 0x0C;
+    int x = rd16(a);
+    if (x < lo) wr16(a, (uint16_t)lo);
+    else if (x > hi) wr16(a, (uint16_t)hi);
+    redirect(0x01E51D);                            /* SEP #$20 : RTS */
+}
+
+void MickeyCoopSplitDraw(uint8_t *dst, size_t pitch, int fw, int fh)
+{
+    if (s_split) draw_warn(dst, pitch, fw, fh);            /* before the halves move */
+    if (!s_split_view || fw < 64 || fw > 1024) return;
+    int e = (fw - 256) / 2, half = fw / 2;
+    int two = s_v2ok && s_v2buf && s_v2w == fw;          /* P2's own view rendered */
+    if (!two) return;                                  /* not yet: one view */
+    /* each half centred on its player, inside its field */
+    int L = s_split_a + e - half / 2;
+    /* P2's x in the field s_v2buf holds, from the build that drew it: her
+     * place now minus the cameras' difference would be off by however far
+     * P1's camera moved since, and her half shook while he walked. */
+    int R = (two ? s_v2sx : s_split_b) + e - half / 2;
+    if (L < 0) L = 0; if (L > fw - half) L = fw - half;
+    if (R < 0) R = 0; if (R > fw - half) R = fw - half;
+    static uint32_t row[1024];
+    /* HUD lines: each half from a view drawn without the HUD; a pixel where
+     * the game's frame differs from P1's HUD-less one is HUD, kept as is */
+    int fresh = rd16(0x1AF1) == s_v1cx && rd16(0x1AF5) == s_v1cy;
+    if (s_v1ok && s_v1buf) for (int y = 0; y < SPLIT_HUD_H && y < fh; y++) {
+        uint32_t *p = (uint32_t *)(dst + (size_t)y * pitch);
+        const uint32_t *n1 = s_v1buf + (size_t)y * fw, *n2 = s_v2buf + (size_t)y * fw;
+        memcpy(row, p, (size_t)fw * 4);
+        uint8_t *mk = s_hudmask + (size_t)y * 1024;
+        for (int x = 0; x < fw; x++) {
+            /* P1's HUD-less view kept from an earlier frame (lag frame mid
+             * pass) is from another camera: diffing it would call the whole
+             * scrolled band HUD. Use the last fresh mask then. */
+            if (fresh) mk[x] = row[x] != n1[x];
+            if (mk[x]) { p[x] = row[x]; continue; }
+            p[x] = x < half ? n1[L + x] : n2[R + x - half];
+            if (x == half - 2 || x == half + 1) p[x] = 0xFF101010u;
+            else if (x == half - 1 || x == half) p[x] = 0xFFE8E8E8u;
+        }
+    }
+    for (int y = SPLIT_HUD_H; y < fh; y++) {
+        uint32_t *p = (uint32_t *)(dst + (size_t)y * pitch);
+        const uint32_t *q = two ? s_v2buf + (size_t)y * fw : row;
+        memcpy(row, p, (size_t)fw * 4);
+        memcpy(p, row + L, (size_t)half * 4);
+        memcpy(p + half, q + R, (size_t)(fw - half) * 4);
+        p[half - 2] = p[half + 1] = 0xFF101010u;    /* divider */
+        p[half - 1] = p[half] = 0xFFE8E8E8u;
+    }
+}
+
+/* ---- P2's view ----------------------------------------------------------
+ * After the game's frame is drawn (end_sim_frame), the field is drawn once
+ * more into s_v2buf from P2's camera (cam2_pos): the PPU and DMA are saved,
+ * each scrolling layer's tilemap is rewritten around that camera from the
+ * level's block map (the same data the game streams, see widescreen.c), its
+ * scroll is moved by the cameras' difference (the parallax layer by its own
+ * ratio), the OAM and the extra objects (P2's skin) are moved the same way,
+ * the frame's raster journal is replayed, and everything is put back. */
+#include "snes/snes.h"
+#include "snes/dma.h"
+#include "beam_frame_driver.h"
+#include "common_cpu_infra.h"
+
+static size_t s_v2_romsz;
+int MickeyCoopSkinIsHud(const PpuExtraObject *o);   /* coop_skin.c */
+static int s_v2bg[2], s_v2dh[2], s_v2dv[2];
+static int s_v2orgh[4], s_v2orgv[4], s_v2wrh[4], s_v2wrv[4];
+
+static uint16_t v2_rom16(uint8_t bank, uint16_t addr)
+{
+    if (addr < 0x8000 || !g_rom) return 0;
+    size_t o = (size_t)(bank & 0x7F) * 0x8000 + (addr - 0x8000);
+    return o + 1 < s_v2_romsz ? (uint16_t)(g_rom[o] | g_rom[o + 1] << 8) : 0;
+}
+
+/* Index of block (0, 0) in the block table, from the left column tracker
+ * (2 columns left of the layer's camera, 1 row above it). */
+static int v2_base_blk(uint32_t layer, int lcx, int lcy)
+{
+    uint16_t blk = rd16(layer + 2), off = rd16(layer + 4), q = rd16(layer + 8);
+    int xin = (off & 0x1F) / 2 * 16 + ((q & 2) ? 8 : 0);
+    int yin = ((off >> 5) & 15) * 16 + ((q & 4) ? 8 : 0);
+    int bx = (lcx - 16 - xin + 128) >> 8, by = (lcy - 8 - yin + 128) >> 8;
+    return (int)blk - by * 0x20 - bx * 2;
+}
+
+int MickeyWsLayerBlocks(uint32_t layer);          /* widescreen.c */
+static uint16_t v2_tile(uint32_t layer, int base, int px, int py)
+{
+    if (px < 0) { int wb = MickeyWsLayerBlocks(layer); if (wb <= 0) return 0; px += wb * 256; }   /* wrapped */
+    if (px < 0 || py < 0) return 0;
+    uint8_t bank = g_ram[layer + 0x4C];
+    uint32_t wbank = (g_ram[layer + 0x46] & 1) ? 0x10000u : 0;
+    int bi = base + (py >> 8) * 0x20 + (px >> 8) * 2;
+    uint16_t blk = rd16((0x1FC00u + (uint32_t)(bi & 0x3FF)) & 0x1FFFF);
+    if (blk & 0x8000) blk = 0;
+    uint16_t off = (uint16_t)(((py >> 4) & 15) * 0x20 + ((px >> 4) & 15) * 2);
+    uint16_t mt = (uint16_t)(rd16((wbank + (uint16_t)(blk + off)) & 0x1FFFF) | 0x8000);
+    return v2_rom16(bank, (uint16_t)(mt + ((px & 8) ? 2 : 0) + ((py & 8) ? 4 : 0)));
+}
+
+static void v2_scroll(void)
+{
+    for (int l = 0; l < 2; l++) {
+        int i = s_v2bg[l];
+        if (i < 0) continue;
+        int h = g_ppu->hScroll[i], v = g_ppu->vScroll[i];
+        if (h != s_v2wrh[i]) s_v2orgh[i] = h;          /* a new value from the journal */
+        if (v != s_v2wrv[i]) s_v2orgv[i] = v;
+        s_v2wrh[i] = g_ppu->hScroll[i] = (uint16_t)((s_v2orgh[i] + s_v2dh[l]) & 0x3FF);
+        s_v2wrv[i] = g_ppu->vScroll[i] = (uint16_t)((s_v2orgv[i] + s_v2dv[l]) & 0x3FF);
+    }
+}
+
+/* BG3 (the HUD) hidden on the HUD's lines of the extra views */
+static uint8_t s_v2mask;
+static void v2_hud_mask(unsigned line)
+{
+    g_snes_ppu_dbg_layer_mask = line < SPLIT_HUD_H ? (uint8_t)(s_v2mask & ~4) : s_v2mask;
+}
+
+static void v2_observer(const struct Ppu *pp, unsigned line, void *ctx)
+{
+    (void)pp; (void)ctx;
+    v2_scroll();
+    v2_hud_mask(line + 1);
+}
+
+static void v1_observer(const struct Ppu *pp, unsigned line, void *ctx)
+{
+    (void)pp; (void)ctx;
+    v2_hud_mask(line + 1);
+}
+
+/* $01:853D, after the sprite build ($01:910E + $01:91CE, JSLs at $01:8535):
+ * build it again from P2's camera into the same buffer, keep that, and put
+ * P1's buffer and cameras back. The buffer is uploaded at the next NMI, so
+ * the view drawn at the end of a frame uses the copy of the frame before. */
+#define SPR_LEN  0x220                      /* $7E:FA80-$7E:FC9F */
+static const uint16_t k_b2cam[6] = { 0x1AF1, 0x1AF5, 0x1DB5, 0x1DB9, 0x1DBC, 0x1DBE };
+static uint8_t s_spr1[SPR_LEN], s_spr2[2][SPR_LEN], s_b2ram[0x10 + 4];
+static uint16_t s_b2cam[6];
+static int s_spr2_n[2], s_spr2_cur;
+static int s_spr2_d[2][2];                  /* camera difference (P2 - P1) each build used */
+static int s_spr2_pend[2];
+static int s_spr2_sx[2], s_spr2_sxp;         /* P2's x in her view each build used */
+static int s_spr2_c[2][2], s_spr2_cp[2];    /* P2's screen origin ($1DB5/$1DB9) each build used */
+static void on_build_done(CpuState *c, uint32_t pc)
+{
+    (void)c; (void)pc;
+    if (s_build2) {
+        int k = s_spr2_cur ^ 1;
+        memcpy(s_spr2[k], g_ram + OAM_BUF, SPR_LEN);
+        s_spr2_n[k] = 1; s_spr2_cur = k;
+        s_spr2_d[k][0] = s_spr2_pend[0]; s_spr2_d[k][1] = s_spr2_pend[1];
+        s_spr2_sx[k] = s_spr2_sxp;
+        s_spr2_c[k][0] = s_spr2_cp[0]; s_spr2_c[k][1] = s_spr2_cp[1];
+        memcpy(g_ram + OAM_BUF, s_spr1, SPR_LEN);
+        memcpy(g_ram + 0x0400, s_b2ram, 0x10);
+        memcpy(g_ram + 0x0046, s_b2ram + 0x10, 4);
+        for (int i = 0; i < 6; i++) wr16(k_b2cam[i], s_b2cam[i]);
+        s_build2 = 0;
+        fp_end(FP_BUILD2, 1);
+        return;
+    }
+    if (!s_split || !s_split_view || !cam2_on()) { s_spr2_n[0] = s_spr2_n[1] = 0; return; }   /* one view: no second build */
+    static int last_frame = -1;            /* once a frame (the hook can fire again here) */
+    if (last_frame == snes_frame_counter) return;
+    last_frame = snes_frame_counter;
+    memcpy(s_spr1, g_ram + OAM_BUF, SPR_LEN);
+    memcpy(s_b2ram, g_ram + 0x0400, 0x10);
+    memcpy(s_b2ram + 0x10, g_ram + 0x0046, 4);
+    for (int i = 0; i < 6; i++) s_b2cam[i] = rd16(k_b2cam[i]);
+    int cx, cy;
+    cam2_pos(&cx, &cy);
+    int dx = cx - s_b2cam[0], dy = cy - s_b2cam[1];
+    s_spr2_pend[0] = dx; s_spr2_pend[1] = dy;
+    s_spr2_cp[0] = (uint16_t)(s_b2cam[2] + dx); s_spr2_cp[1] = (uint16_t)(s_b2cam[3] + dy);
+    s_spr2_sxp = (int16_t)(rd16(CO_REC + 0x0C) - (uint16_t)(s_b2cam[2] + dx));
+    for (int i = 0; i < 6; i++) wr16(k_b2cam[i], (uint16_t)(s_b2cam[i] + ((i & 1) ? dy : dx)));
+    /* $01:91A6, the buffer's reset */
+    wr16(0x040D, 0); wr16(0x0408, 0); wr16(0x040A, 0);
+    wr16(0x0048, 8); wr16(0x0046, 0);
+    memset(g_ram + 0xFC80, 0, 0x20);
+    wr16(0x0403, 0x0080);
+    s_build2 = 1;
+    fp_begin(FP_BUILD2);
+    redirect(0x018535);
+}
+
+/* $01:9193, the sprite build's "not on screen" branch (clears +$08 bit
+ * $4000; the object code kills an object without it, $03:91E1 etc.): the
+ * build for P2's view only adds to what P1's view found on screen. */
+static void on_offscreen(CpuState *c, uint32_t pc) { (void)c; (void)pc; if (s_build2) redirect(0x01919A); }
+
+static int s_v2sx_pend;
+void MickeyCoopView2Render(void)
+{
+    if (s_split_view && mid_pass()) return;   /* lag frame mid-pass: keep last frame's views */
+    s_v2ok = 0;
+    s_v1ok = 0;
+    if (!s_split || !s_split_view || !cam2_on() || !in_view(0) || !g_ppu || !g_snes || !g_snes->dma) return;
+    int e = g_ppu->extraLeftRight, fw = 256 + 2 * e, fh = 224;
+    if (fw > 1024) return;
+    if (!s_v2buf) s_v2buf = (uint32_t *)calloc((size_t)1024 * 240, 4);
+    if (!s_v2buf) return;
+    if (!s_v1buf) s_v1buf = (uint32_t *)calloc((size_t)1024 * 240, 4);
+    if (!s_v1buf) return;
+    int cx, cy;
+    cam2_pos(&cx, &cy);
+    int c1x = rd16(0x1AF1), c1y = rd16(0x1AF5);
+    int dx = cx - c1x, dy = cy - c1y;
+    /* What the PPU shows now (scroll and OAM) was set at the last NMI from
+     * the frame before's cameras, and P2's sprites were built with that
+     * frame's difference: shift the layers by the same one, or every pixel
+     * P1's camera moved in a frame shows up as jitter in P2's view. */
+    {
+        int prev = s_spr2_cur ^ 1;
+        int sx2 = s_split_b - dx;
+        if (s_spr2_n[prev]) { dx = s_spr2_d[prev][0]; dy = s_spr2_d[prev][1]; sx2 = s_spr2_sx[prev]; }
+        s_v2sx_pend = sx2;
+    }
+
+    static Ppu save;
+    static uint8_t dsave[sizeof(Dma)];
+    memcpy(&save, g_ppu, sizeof(Ppu));
+    memcpy(dsave, g_snes->dma, sizeof(Dma));
+    s_v2mask = g_snes_ppu_dbg_layer_mask;
+
+    /* P1's view again, without the HUD (BG3 and the HUD faces) */
+    static PpuExtraObject xo1[64];
+    size_t n1 = 0;
+    for (size_t i = 0; i < g_ppu->extraObjectCount && n1 < 64; i++)
+        if (!MickeyCoopSkinIsHud(&g_ppu->extraObjects[i])) xo1[n1++] = g_ppu->extraObjects[i];
+    g_ppu->extraObjects = n1 ? xo1 : NULL;
+    g_ppu->extraObjectCount = n1;
+    PpuBeginDrawing(g_ppu, (uint8_t *)s_v1buf, (size_t)fw * 4, save.renderFlags);
+    v2_hud_mask(0);
+    snes_beam_frame_driver_draw_ppu_frame_observed(v1_observer, NULL);
+    memcpy(g_ppu, &save, sizeof(Ppu));
+    memcpy(g_snes->dma, dsave, sizeof(Dma));
+
+    /* the scrolling layers: tiles around P2's camera, scroll deltas */
+    for (int l = 0; l < 2; l++) {
+        uint32_t layer = 0x1AB6u + (uint32_t)l * 0x156u;
+        s_v2bg[l] = -1;
+        if (!g_ram[layer + 0x4F]) continue;
+        uint16_t vbase = rd16(layer + 0x2E);
+        for (int i = 0; i < 4; i++)
+            if (((g_ppu->bgXsc[i] & 0xFC) << 8) == vbase) s_v2bg[l] = i;
+        if (s_v2bg[l] < 0) continue;
+        int lcx = rd16(layer + 0x3B), lcy = rd16(layer + 0x3F);
+        int ldx = c1x ? (int)((long)dx * lcx / c1x) : dx;   /* parallax ratio */
+        int ldy = c1y ? (int)((long)dy * lcy / c1y) : dy;
+        if (l != 0) {
+            /* The far layer's scroll comes from a raster table the game
+             * builds with this frame's camera (the near layer's register is
+             * from the frame before's): P2's own parallax position from her
+             * camera now, minus P1's. The ratio rounded to 1/256, so the
+             * layer's whole-pixel camera does not make it wobble. */
+            int rx = c1x ? (int)(((long)lcx * 256 + c1x / 2) / c1x) : 256;
+            int ry = c1y ? (int)(((long)lcy * 256 + c1y / 2) / c1y) : 256;
+            ldx = (int)(((long)cx * rx) >> 8) - lcx;
+            ldy = (int)(((long)cy * ry) >> 8) - lcy;
+        }
+        if (l == 0) { ldx = dx; ldy = dy; }
+        s_v2dh[l] = ldx; s_v2dv[l] = ldy;
+        int base = v2_base_blk(layer, lcx, lcy);
+        int x0 = ((lcx + ldx - e - 16) & ~7), x1 = lcx + ldx + 256 + e + 16;
+        int y0 = ((lcy + ldy - 8) & ~7), y1 = lcy + ldy + 232;
+        for (int py = y0; py < y1; py += 8)
+            for (int px = x0; px < x1; px += 8) {
+                if (py < 0) continue;
+                int tx = (px >> 3) & 63, ty = py >> 3;
+                uint16_t a = (uint16_t)(vbase + (ty & 31) * 32 + (tx & 31) + ((tx & 32) ? 0x400 : 0));
+                g_ppu->vram[a & 0x7FFF] = v2_tile(layer, base, px, py);
+            }
+    }
+    for (int i = 0; i < 4; i++) s_v2wrh[i] = s_v2wrv[i] = -1;
+
+    /* sprites: the game's own build from P2's camera (on_build_done), the
+     * frame before's copy (what the OAM holds now); else P1's moved */
+    int prev = s_spr2_cur ^ 1;
+    if (s_spr2_n[prev]) {
+        memcpy(g_ppu->oam, s_spr2[prev], 0x200);
+        memcpy(g_ppu->highOam, s_spr2[prev] + 0x200, 0x20);
+    } else for (int sl = 0; sl < 128; sl++) {
+        uint16_t pos = g_ppu->oam[sl * 2];
+        int sh = (sl & 3) * 2;
+        uint8_t *hi = &g_ppu->highOam[sl >> 2];
+        int x = (pos & 0xFF) | ((*hi >> sh) & 1) << 8, y = pos >> 8;
+        if (x >= 256) x -= 512;
+        if (y >= 0xE0) continue;                      /* hidden */
+        int nx = x - dx, ny = y - dy;
+        if (nx < -64 || nx > 255 || ny < -32 || ny >= 0xE0) { g_ppu->oam[sl * 2] = (uint16_t)((pos & 0xFF) | 0xF000); continue; }
+        g_ppu->oam[sl * 2] = (uint16_t)((nx & 0xFF) | (ny & 0xFF) << 8);
+        *hi = (uint8_t)((*hi & ~(1 << sh)) | ((nx >> 8) & 1) << sh);
+    }
+    static PpuExtraObject xo[64];
+    size_t nxo = g_ppu->extraObjectCount < 64 ? g_ppu->extraObjectCount : 64;
+    for (size_t i = 0; i < nxo; i++) {
+        xo[i] = g_ppu->extraObjects[i];
+        int scx, scy;
+        if (s_spr2_n[prev] && MickeyCoopSkinP2Cam(&xo[i], &scx, &scy)) {
+            /* P2's body: from the camera it was latched with to the one
+             * this view's build used (P1's may have moved in between) */
+            xo[i].x += (int16_t)(scx - s_spr2_c[prev][0]);
+            xo[i].y += (int16_t)(scy - s_spr2_c[prev][1]);
+        } else if (!MickeyCoopSkinIsHud(&xo[i])) { xo[i].x -= dx; xo[i].y -= dy; }
+        else xo[i].y = -1000;                         /* the HUD faces: not in this view */
+    }
+    g_ppu->extraObjects = nxo ? xo : NULL;
+    g_ppu->extraObjectCount = nxo;
+
+    PpuBeginDrawing(g_ppu, (uint8_t *)s_v2buf, (size_t)fw * 4, save.renderFlags);
+    v2_scroll();
+    v2_hud_mask(0);
+    snes_beam_frame_driver_draw_ppu_frame_observed(v2_observer, NULL);
+    g_snes_ppu_dbg_layer_mask = s_v2mask;
+
+    memcpy(g_ppu, &save, sizeof(Ppu));
+    memcpy(g_snes->dma, dsave, sizeof(Dma));
+    (void)fh;
+    s_v1ok = 1; s_v1cx = c1x; s_v1cy = c1y;
+    s_v2ok = 1; s_v2w = fw; s_v2dx = dx; s_v2dy = dy; s_v2sx = s_v2sx_pend;
+}
+
+static int s_turn_p = -1;              /* player the current object's turn saw (-1: not chosen) */
 static uint32_t s_obj_free;            /* free slots when the current object's turn began */
 static int s_obj_owner;
 static void on_slot_start(CpuState *cpu, uint32_t pc24)
@@ -1012,6 +1761,7 @@ static void on_slot_start(CpuState *cpu, uint32_t pc24)
         if (s_coop_on) ev_pass();
         return;
     }
+    s_turn_p = -1;
     s_ev_ctx = 0;
     s_ev_0383 = g_ram[0x0383];
     /* Objects an object spawns in its turn (the magician's sparkles, the
@@ -1043,6 +1793,7 @@ static void on_slot_start(CpuState *cpu, uint32_t pc24)
         else if (!use2 && inv1 && !inv2 && d2 < 96) use2 = 1;
     }
     if (s_snd_trace > 1) fprintf(stderr, "slot %d type %02X use2=%d d1=%d d2=%d\n", n, e[6], use2, dist(REC, e), dist(CO_REC, e));
+    s_turn_p = use2;
     if (!use2) return;
     s_ev_ctx = 1;
     swap_p2_context();
@@ -1055,7 +1806,7 @@ static void on_slot_start(CpuState *cpu, uint32_t pc24)
     s_eswap_q = g_ram[GFXQ];
 }
 
-static void on_slot_end(CpuState *cpu, uint32_t pc24)
+static void on_slot_end_body(CpuState *cpu, uint32_t pc24)
 {
     (void)pc24;
     if (cpu->D == 0x0490) {
@@ -1097,13 +1848,56 @@ static void on_slot_end(CpuState *cpu, uint32_t pc24)
     swap_p2_context();
 }
 
+/* Springy branch (type $2B, $03:A62A): its turn sees one player, the
+ * nearest, and only that one is tested for standing on it ($03:A66E: sets
+ * $198D, the bounce). With both on it, or one stepping on while the other
+ * rides, the other lost it and fell. After its turn the stand test runs
+ * once more for the other player, in his context: JSR $A66E made by hand,
+ * returning to $03:9139 (this hook again, which puts the context back). */
+#define RIDE_TYPE  0x2B
+static int s_ride2;                    /* 0 none, 1 P1's extra test, 2 P2's */
+static void on_slot_end(CpuState *cpu, uint32_t pc24)
+{
+    if (s_ride2) {
+        if (s_ride2 == 2) swap_p2_context();
+        s_ride2 = 0;
+        return;
+    }
+    uint16_t d = cpu->D;
+    int used = s_turn_p;
+    s_turn_p = -1;
+    on_slot_end_body(cpu, pc24);
+    if (!s_coop_on || used < 0 || d < 0x04E0 || d >= 0x0E90 || (d - 0x0490) % 0x50) return;
+    if (!g_ram[d] || g_ram[d + 6] != RIDE_TYPE) return;
+    if (!g_ram[CO_ACTIVE] || g_ram[CO_INP2] || g_ram[CO_ESWAP] || g_ram[CO_EV]) return;
+    int o = 1 - used;
+    if (!alive(o) || dist(o ? CO_REC : REC, g_ram + d) > 0x80) return;
+    if (o) swap_p2_context();
+    if (g_ram[0x04AF] & 0x80) { if (o) swap_p2_context(); return; }   /* as $03:A62F */
+    uint16_t sp = cpu->S;                  /* JSR $A66E from $9136: RTS lands on $9139 */
+    g_ram[sp] = 0x91; g_ram[(uint16_t)(sp - 1)] = 0x38;
+    cpu->S = (uint16_t)(sp - 2);
+    cpu->P |= 0x30; cpu->m_flag = cpu->x_flag = 1;   /* $A66E runs 8-bit (SEP #$30) */
+    cpu->X &= 0xFF; cpu->Y &= 0xFF;
+    s_ride2 = o ? 2 : 1;
+    redirect(0x03A66E);
+}
+
+static int s_cam_hold;
+static uint16_t s_hold_cam[2];
 static void on_cam_in(CpuState *c, uint32_t pc)
 {
+    DBGPOS("cam_in");
     (void)c; (void)pc;
     if (!s_coop_on || !g_ram[CO_ACTIVE]) return;
     memcpy(g_ram + CO_CAM + 5, g_ram + 0x1AF1, 2);  /* camera before the update */
     int a0 = alive(0), a1 = alive(1);
+    /* split, P1 falling off the screen: his half holds still until he is
+     * gone, then the camera takes P2's place (on_cam_out) */
+    s_cam_hold = s_split && s_in_level && a1 && !a0 && in_view(0);
+    if (s_cam_hold) { s_hold_cam[0] = rd16(0x1AF1); s_hold_cam[1] = rd16(0x1AF5); return; }
     if (!a1) return;                       /* P1 (or nobody, stock freeze) */
+    if (s_split && a0) return;             /* split: each player has a camera, the game's is P1's */
     memcpy(g_ram + CO_CAM, g_ram + REC + 0x0C, 2);
     memcpy(g_ram + CO_CAM + 2, g_ram + REC + 0x0F, 2);
     g_ram[CO_CAM + 4] = 1;
@@ -1127,11 +1921,35 @@ static void on_bump(CpuState *c, uint32_t pc)
 
 static void on_cam_out(CpuState *c, uint32_t pc)
 {
+    DBGPOS("cam_out");
     (void)c;
+    if (s_cam_hold) {                      /* the camera as it was before the update */
+        wr16(0x1AF1, s_hold_cam[0]); wr16(0x1AF5, s_hold_cam[1]);
+        return;
+    }
+    /* Split, a camera lock (boss / mid-boss) ahead: only P1's camera sets it
+     * off, so it does not move on while P2 is off P1's screen. P1 is held at
+     * his screen's edge until she catches up; both start the fight together. */
+    if (s_split && s_in_level && alive(0) && alive(1) && !g_ram[0x1D8D] && lock_pending()) {
+        int e = MickeyWsExtra(), old = rd16(CO_CAM + 5), x2 = rd16(CO_REC + 0x0C);
+        if (x2 < old + 16 - e || x2 > old + 240 + e) {
+            if ((int)rd16(0x1AF1) > old) wr16(0x1AF1, (uint16_t)old);
+        }
+    }
     if (!g_ram[CO_CAM + 4]) return;
     memcpy(g_ram + REC + 0x0C, g_ram + CO_CAM, 2);
     memcpy(g_ram + REC + 0x0F, g_ram + CO_CAM + 2, 2);
     g_ram[CO_CAM + 4] = 0;
+    /* Split screen, P1 out (dying, waiting, balloon): the game's camera
+     * takes P2's view at once instead of easing across the level, so the
+     * picture is the one she already had and P1's balloon shows up by her. */
+    if (s_split && !alive(0) && alive(1) && s_in_level && !g_ram[0x1D8D]) {
+        int cx, cy;
+        cam2_pos(&cx, &cy);
+        wr16(0x1AF1, (uint16_t)cx);
+        wr16(0x1AF5, (uint16_t)cy);
+        return;
+    }
     /* Never scroll so far that the other player would be pushed: keep the
      * camera where both fit (before the level-bounds clamp at $C565). */
     /* $1D8D != 0: horizontal scroll frozen (boss arenas, $02:91EA etc.). */
@@ -1170,6 +1988,7 @@ static uint8_t s_intro_seen, s_entry_drop;
 
 static void coop_pre(CpuState *cpu, uint32_t pc24)
 {
+    DBGPOS("pre");
     (void)cpu; (void)pc24;
     uint8_t p1_state = g_ram[REC];
     if (g_ram[CO_ESWAP]) { g_ram[CO_ESWAP] = 0; memcpy(g_ram + 0x02D0, g_ram + CO_EPAD, 10); swap_p2_context(); }
@@ -1221,6 +2040,18 @@ static void coop_pre(CpuState *cpu, uint32_t pc24)
         /* $01:8471 for P2: last frame's position ($197D-$1982) */
         memcpy(g_ram + CO_G2 + 0x10 + 0x2D, g_ram + CO_REC + 0x0B, 4);
         memcpy(g_ram + CO_G2 + 0x10 + 0x31, g_ram + CO_REC + 0x0F, 2);
+        if (g_ram[CO_GRACE]) g_ram[CO_GRACE]--;
+        /* recent activity (decaying sum of movement), split_far's vertical rule */
+        for (int p = 0; p < 2; p++) {
+            uint32_t r = p ? CO_REC : REC;
+            int dx = rd16(r + 0x0C) - rd16(CO_PREV + p * 4), dy = rd16(r + 0x0F) - rd16(CO_PREV + p * 4 + 2);
+            int m = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
+            if (m > 8) m = 8;                              /* teleports (spawn, doors) */
+            int act = rd16(CO_PREV + 8 + p * 2);
+            wr16(CO_PREV + 8 + p * 2, (uint16_t)(act - act / 16 + m * 16));
+        }
+        wr16(CO_PREV + 0, rd16(REC + 0x0C)); wr16(CO_PREV + 2, rd16(REC + 0x0F));
+        wr16(CO_PREV + 4, rd16(CO_REC + 0x0C)); wr16(CO_PREV + 6, rd16(CO_REC + 0x0F));
     }
     memcpy(g_ram + CO_PAD, g_ram + 0x02D0, 10);
     memcpy(g_ram + CO_GFXQ, g_ram + GFXQ, GFXQ_LEN);
@@ -1230,6 +2061,7 @@ static void coop_pre(CpuState *cpu, uint32_t pc24)
     swap_lives();
     if (g_ram[CO_ACTIVE]) { swap_globals(); swap_hook(); }
     g_ram[CO_INP2] = 1;
+    fp_begin(FP_P2);
     if (!g_ram[CO_ACTIVE]) g_ram[REC] = 0;  /* empty slot: loop skips it */
     select_pad2();
     s_intro_seen = g_ram[INTRO_SEEN];
@@ -1240,6 +2072,7 @@ static void coop_pre(CpuState *cpu, uint32_t pc24)
 
 static void coop_post(CpuState *cpu, uint32_t pc24)
 {
+    DBGPOS("post");
     (void)cpu; (void)pc24;
     if (s_trace && g_ram[CO_ACTIVE]) {
         static uint8_t seen[0x2000];
@@ -1253,6 +2086,7 @@ static void coop_post(CpuState *cpu, uint32_t pc24)
     }
     if (!g_ram[CO_ACTIVE]) g_ram[REC] = 0;
     g_ram[CO_INP2] = 0;
+    fp_end(FP_P2, 0);
     if (g_ram[CO_ACTIVE]) { swap_globals(); swap_hook(); }
     { uint8_t t = g_ram[INVULN]; g_ram[INVULN] = g_ram[CO_INV2]; g_ram[CO_INV2] = t; }
     swap_lives();
@@ -1277,6 +2111,7 @@ int  MickeyCoopSkinLoad(const char *dir);                    /* coop_skin.c */
 int  MickeyCoopSkinActive(void);
 int  MickeyCoopSkinFaceSheet(void);
 void MickeyCoopSkinLatch(int valid, int sx, int sy, int left, int state, int frame, int costume, int slot, int blink);
+void MickeyCoopSkinCam(int cx, int cy);
 void MickeyCoopSkinHud(int on, int face, int face_x, int grey);
 void MickeyCoopSkinPrio(int prio);
 
@@ -1284,7 +2119,22 @@ void MickeyCoopSkinPrio(int prio);
  * his sprites start in the buffer, so she can take their priority. */
 static uint16_t s_p1_oam0;
 static int s_p1_prio = -1;
-static void on_p1_draw(CpuState *cpu, uint32_t pc24) { (void)pc24; if (!g_ram[CO_DRAWING]) s_p1_oam0 = (uint16_t)cpu->X; }
+static void on_p1_draw(CpuState *cpu, uint32_t pc24)
+{
+    (void)pc24;
+    if (g_ram[CO_DRAWING]) return;
+    s_p1_oam0 = (uint16_t)cpu->X;
+    /* P2's view: the body is drawn without the build's on-screen test, and
+     * the sprite X is 9 bits, so a P1 far off her camera wrapped back into
+     * her view (a ghost Mickey). Skip him when he is off her screen. */
+    if (s_build2) {
+        int e = MickeyWsExtra();
+        int sx = (int16_t)(rd16(REC + 0x0C) - rd16(0x1DB5));
+        int sy = (int16_t)(rd16(REC + 0x0F) - rd16(0x1DB9));
+        if (sx < -e - 48 || sx > 256 + e + 48 || sy < -48 || sy > 224 + 64)
+            redirect(0x01921F);
+    }
+}
 
 static void coop_draw(CpuState *cpu, uint32_t pc24)
 {
@@ -1331,8 +2181,10 @@ static void coop_draw(CpuState *cpu, uint32_t pc24)
         int slot = (int)(cpu->X >> 2) & 0x7F;
         int blink = g_ram[CO_INV2] != 0 && !g_ram[CO_INP2];      /* her $033F, blinking */
         /* his last body sprite; none this frame (blinking, hidden): keep the last one */
-        if (cpu->X > s_p1_oam0 && cpu->X <= 0x200) s_p1_prio = (g_ram[OAM_BUF + cpu->X - 4 + 3] >> 4) & 3;
+        if (!s_build2 && cpu->X > s_p1_oam0 && cpu->X <= 0x200) s_p1_prio = (g_ram[OAM_BUF + cpu->X - 4 + 3] >> 4) & 3;
+        if (s_build2) return;                          /* P2's view: she is latched already */
         MickeyCoopSkinPrio(s_p1_prio);
+        MickeyCoopSkinCam(rd16(0x1DB5), rd16(0x1DB9));
         MickeyCoopSkinLatch(valid, sx, sy, left, g_ram[CO_REC + 0x2D], g_ram[CO_REC + 0x27], costume, slot, blink);
         return;
     }
@@ -1372,6 +2224,7 @@ static void coop_draw(CpuState *cpu, uint32_t pc24)
  * there. The HUD icon shows the pick in grey (palette 4, as the bar does)
  * and the costume being worn in colour. For P2 grey means "transforming". */
 static int s_coop_on;
+static int s_hud_mirror = 1;                /* option "hud": P1's block mirrored (default) */
 #define HUD(row, col) (0xD800u + (row) * 0x40u + (col) * 2u)
 static uint16_t hud_rd(int r, int c) { return rd16(HUD(r, c)); }
 static int hud_wr(int r, int c, uint16_t v) { if (hud_rd(r, c) == v) return 0; wr16(HUD(r, c), v); return 1; }
@@ -1441,13 +2294,13 @@ static void put_icon(uint16_t (*g)[32], int col, int costume, int grey, int nati
 
 /* Hearts as $01:F94F draws them: max($02B0,1) outlines ($8F), the first
  * $02B1 filled ($8E): 5 on row 1, the 6th-10th on row 2 after the lives. */
-static void put_hearts(uint16_t (*g)[32], int col, int max, int n)
+static void put_hearts(uint16_t (*g)[32], int col, int max, int n, int dir)
 {
     if (max < 1) max = 1;
     if (max > 10) max = 10;
     if (n & 0x80) n = 0;
     for (int i = 0; i < max; i++)
-        g[i < 5 ? 0 : 1][col + i % 5] = i < n ? 0x248E : 0x248F;
+        g[i < 5 ? 0 : 1][col + dir * (i % 5)] = i < n ? 0x248E : 0x248F;
 }
 
 static void put_lives(uint16_t (*g)[32], int col, uint16_t pal, int lives)
@@ -1464,7 +2317,7 @@ static void put_lives(uint16_t (*g)[32], int col, uint16_t pal, int lives)
  * $00:ECD2-$ED19: 4 units a tile, full tiles $6B / $7B, partial $68-$6A /
  * $78-$7A, per-tile family and palette by kind; the row below is the same,
  * flipped vertically. */
-static void put_gauge(uint16_t (*g)[32], int col, int costume, const uint8_t *st)
+static void put_gauge(uint16_t (*g)[32], int col, int costume, const uint8_t *st, int dir)
 {
     static const uint8_t fam[2][8] = { { 0, 0, 0, 0, 1, 1, 1, 1 }, { 0, 0, 1, 1, 1, 1, 1, 1 } };
     static const uint16_t pal[2][8] = {
@@ -1477,8 +2330,9 @@ static void put_gauge(uint16_t (*g)[32], int col, int costume, const uint8_t *st
     for (int i = 0; i < 8 && v > 0; i++, v -= 4) {
         uint16_t base = fam[k][i] ? 0x2078 : 0x2068;
         uint16_t t = (uint16_t)((v >= 4 ? base + 3 : base + v - 1) | pal[k][i]);
-        g[2][col + i] = t;
-        g[3][col + i] = (uint16_t)(t | 0x8000);
+        if (dir < 0) t |= 0x4000;            /* fills from the right */
+        g[2][col + dir * i] = t;
+        g[3][col + dir * i] = (uint16_t)(t | 0x8000);
     }
 }
 
@@ -1506,7 +2360,7 @@ static void balloon_frame(void)
         int sx = (int16_t)(rd16(CO_PL(p) + PL_BX) - rd16(0x1DB5));
         int sy = (int16_t)(rd16(CO_PL(p) + PL_BY) - rd16(0x1DB9));
         uint16_t t = rd16(CO_PL(p) + PL_TIMER);
-        MickeyCoopBalloon(p, on, sx, sy - 28, t > BALLOON_MAX - 60);
+        MickeyCoopBalloon(p, on, sx, sy, t > BALLOON_MAX - 60);   /* feet: the balloon takes the body's place */
     }
 }
 
@@ -1593,21 +2447,30 @@ static void share_max_hearts(void)
     fprintf(stderr, "coop: max hearts shared (%d)\n", hi[0]);
 }
 
+/* Column of P1's round frame in our HUD (row 1): 9 mirrored, 1 classic. */
+int MickeyCoopHudP1Col(void) { return s_hud_mirror ? 9 : 1; }
+
 void MickeyCoopHudFrame(void)
 {
     if (!s_coop_on) return;
     if (!g_ram[0x0288]) {                    /* 1 PLAYER from the menu: stock game */
         MickeyCoopMapLatch(0, 0, 0, 0, 0, 0);
         MickeyCoopSkinHud(0, 0, 0, 0);
+        s_split_view = 0;
         return;
     }
     fix_turn();
     music_watch();
     map_frame();
     balloon_frame();
-    int stock = hud_rd(1, 18) == 0x206C;
-    int ours = hud_rd(1, 1) == 0x2064 && hud_rd(1, 19) == 0x2864;
+    /* stock 1P HUD, or the stock 2P one ("2P GAME" via the map: P1's block
+     * in palette 3 at cols 0-7, P2's frame at col 19) */
+    int stock = hud_rd(1, 18) == 0x206C ||
+                (hud_rd(1, 1) == 0x2C64 && hud_rd(1, 19) == 0x2864);
+    int ours = hud_rd(1, MickeyCoopHudP1Col()) == 0x2064 && hud_rd(1, 19) == 0x2864;
     s_in_level = stock || ours;
+    split_frame();
+    split_warn_frame();
     if (!stock && !ours) { MickeyCoopSkinHud(0, 0, 0, 0); return; }   /* no level HUD */
     share_max_hearts();
     int dirty = strip_bar();
@@ -1619,10 +2482,17 @@ void MickeyCoopHudFrame(void)
     int pick = p1_pick();
     if (pick >= 0 && pick != p1_worn) { p1 = pick; p1_grey = 1; }
     if (g_ram[COSTUME + 1] != g_ram[COSTUME]) p1_grey = 1;        /* transforming */
-    put_icon(g, 1, p1, p1_grey, 0, 0x0000);
-    put_hearts(g, 5, g_ram[PSTATE + 0], g_ram[PSTATE + 1]);
-    put_lives(g, 2, 0x2000, g_ram[0x0372]);
-    put_gauge(g, 5, g_ram[COSTUME + 1] & 3, g_ram + PSTATE);
+    if (s_hud_mirror) {                      /* P1 mirrored: frame by the coins, hearts and gauge to the left */
+        put_icon(g, 9, p1, p1_grey, 0, 0x0000);
+        put_hearts(g, 8, g_ram[PSTATE + 0], g_ram[PSTATE + 1], -1);
+        put_lives(g, 10, 0x2000, g_ram[0x0372]);
+        put_gauge(g, 8, g_ram[COSTUME + 1] & 3, g_ram + PSTATE, -1);
+    } else {
+        put_icon(g, 1, p1, p1_grey, 0, 0x0000);
+        put_hearts(g, 5, g_ram[PSTATE + 0], g_ram[PSTATE + 1], 1);
+        put_lives(g, 2, 0x2000, g_ram[0x0372]);
+        put_gauge(g, 5, g_ram[COSTUME + 1] & 3, g_ram + PSTATE, 1);
+    }
 
     put_coins(g);
 
@@ -1632,9 +2502,9 @@ void MickeyCoopHudFrame(void)
     if (g_ram[CO_PICK2] && ((g_ram[CO_PICK2] - 1) & 3) != p2) { p2 = (g_ram[CO_PICK2] - 1) & 3; p2_grey = 1; }
     int face = MickeyCoopSkinActive() && (p2 == 0 || MickeyCoopSkinFaceSheet());
     put_icon(g, 19, p2, p2_grey, face, 0x0800);   /* pink, like her lives */
-    put_hearts(g, 23, st2[0], st2[1]);
+    put_hearts(g, 23, st2[0], st2[1], 1);
     put_lives(g, 20, 0x2800, g_ram[CO_ACTIVE] || g_ram[CO_PINIT] ? g_ram[CO_LIVES2] : g_ram[0x0372]);
-    put_gauge(g, 23, st2[4] & 3, st2);
+    put_gauge(g, 23, st2[4] & 3, st2, 1);
 
     for (int r = 0; r < 4; r++)
         for (int c = 0; c < 32; c++) dirty |= hud_wr(r + 1, c, g[r][c]);
@@ -1747,6 +2617,7 @@ void MickeyCoopOnRomLoaded(uint8_t *rom, size_t size)
     interp_bridge_add_pre_opcode_hook(0x01925Cu, on_build_end);
     interp_bridge_add_pre_opcode_hook(0x019226u, on_hook_drawn);
     fx_capture(rom, size);
+    s_v2_romsz = size;
     interp_bridge_add_pre_opcode_hook(PARK_PC, on_parked);
     interp_bridge_add_pre_opcode_hook(CAM_IN_PC, on_cam_in);
     interp_bridge_add_pre_opcode_hook(0x01EAF3u, on_bump);
@@ -1755,6 +2626,49 @@ void MickeyCoopOnRomLoaded(uint8_t *rom, size_t size)
         char v[16];
         if (pe && *pe) s_push = pe[0] == '1';
         else if (snes_mod_runtime_feature_option_value_c(COOP_PKG, "coop", "push", v, sizeof v)) s_push = !strcmp(v, "on");
+    }
+    {
+        const char *de = getenv("MQ_COOP_DIST");
+        char v[16];
+        if (de && *de) s_maxdist = s_maxdist_ws = atoi(de);
+        else {
+            if (snes_mod_runtime_feature_option_value_c(COOP_PKG, "coop", "maxdist", v, sizeof v)) s_maxdist = atoi(v);
+            if (snes_mod_runtime_feature_option_value_c(COOP_PKG, "coop", "maxdist_ws", v, sizeof v)) s_maxdist_ws = atoi(v);
+        }
+        fprintf(stderr, "coop: max distance 4:3=%d widescreen=%d (<=0 = screen)\n", s_maxdist, s_maxdist_ws);
+    }
+    {
+        const char *he = getenv("MQ_COOP_HUD");
+        char v[16];
+        if (he && *he) s_hud_mirror = strcmp(he, "classic") != 0;
+        else if (snes_mod_runtime_feature_option_value_c(COOP_PKG, "coop", "hud", v, sizeof v)) s_hud_mirror = strcmp(v, "classic") != 0;
+    }
+    {
+        const char *se = getenv("MQ_COOP_SPLIT");
+        char v[16];
+        if (se && *se) s_split = se[0] == '1';
+        else if (snes_mod_runtime_feature_option_value_c(COOP_PKG, "coop", "split", v, sizeof v)) s_split = !strcmp(v, "on");
+        if (s_split) {
+            interp_bridge_add_pre_opcode_hook(0x01E500u, on_screen_clamp);
+            interp_bridge_add_pre_opcode_hook(0x0291DDu, on_lock_wait);
+            interp_bridge_add_pre_opcode_hook(0x01853Du, on_build_done);
+            interp_bridge_add_pre_opcode_hook(0x019193u, on_offscreen);
+            if (getenv("MQ_SP2_DBG")) { interp_bridge_add_pre_opcode_hook(0x02F458u, dbg_alloc); interp_bridge_add_pre_opcode_hook(0x02F489u, dbg_alloc); interp_bridge_add_pre_opcode_hook(0x0392B1u, dbg_kill); interp_bridge_add_pre_opcode_hook(0x02F2ECu, dbg_alloc); interp_bridge_add_pre_opcode_hook(0x02F311u, dbg_alloc); interp_bridge_add_pre_opcode_hook(0x0392C9u, dbg_kill); }
+                    const char *c2 = getenv("MQ_COOP_CAM2");
+            if (!(c2 && c2[0] == '0')) {
+                interp_bridge_add_pre_opcode_hook(0x0184FEu, on_spawn_done);
+                interp_bridge_add_pre_opcode_hook(0x02F1B0u, on_spawn_reset);
+                interp_bridge_add_pre_opcode_hook(0x039213u, on_range);
+                interp_bridge_add_pre_opcode_hook(0x01E1BAu, on_pit_test);
+                interp_bridge_add_pre_opcode_hook(0x03927Du, on_range_axis);
+                interp_bridge_add_pre_opcode_hook(0x03928Fu, on_range_axis);
+            }
+            const char *db = getenv("MQ_COOP_DBALLOON");
+            s_dist_balloon = db && db[0] == '1';
+            const char *vl = getenv("MQ_COOP_VLIM");
+            if (vl && *vl) s_vlim = atoi(vl);
+            fprintf(stderr, "coop: split screen on\n");
+        }
     }
     interp_bridge_add_pre_opcode_hook(CAM_OUT_PC, on_cam_out);
     interp_bridge_add_pre_opcode_hook(CAM_OUT2_PC, on_cam_out);

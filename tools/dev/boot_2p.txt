@@ -1,0 +1,43 @@
+# Input script (host --script): boots in turbo, presses Start on the title
+# and picks "2P GAME". Waits on game state (WRAM), not fixed frame counts.
+# Grammar: snesrecomp/runner/src/desktop/host_main.c LoadScript.
+#
+# RAM used (found by diffing WRAM dumps, see docs/COOP_RE_NOTES.md):
+#   $012B (word)  title task resume PC, bank $00:
+#                 $9AD3 = "PRESS START" waiting, $9B2F = 1P/2P/OPTIONS menu
+#   $0400         menu cursor: 0 = 1P GAME, 1 = 2P GAME, 2 = OPTIONS
+#   $0288         2P game flag, set by the menu at $00:9B67
+#   $005C         main task id: $BC/$A0/$F8 intro cutscenes and map, $A8 = level
+# An until that times out ends the run with exit code 3.
+turbo on
+until16 012B == 9AD3 3000   # title shows PRESS START
+press start 2
+until16 012B == 9B2F 600    # menu up
+press down 2
+until 0400 == 01 120        # cursor on 2P GAME
+press start 2
+until 0288 == 01 600        # 2P game started
+# Skip the cutscenes and the map: Start every 60 frames (10 presses reach
+# the level's load; one more would pause it), then wait for the level task.
+wait 60
+press start 2
+wait 60
+press start 2
+wait 60
+press start 2
+wait 60
+press start 2
+wait 60
+press start 2
+wait 60
+press start 2
+wait 60
+press start 2
+wait 60
+press start 2
+wait 60
+press start 2
+wait 60
+press start 2
+until 005C == A8 3000      # level (READY)
+turbo off

@@ -1,7 +1,7 @@
-/* F10 cheat menu.
+/* Cheat / debug menu (the ' key; was F10).
  *
- * F10 (no modifier) opens a panel over the game; Up/Down pick a row, Left/Right
- * pick the P1 / P2 column, Return or Space toggles, F10 or Esc closes. While it
+ * ' (no modifier) opens a panel over the game; Up/Down pick a row, Left/Right
+ * pick the P1 / P2 column, Return or Space toggles, ' or Esc closes. While it
  * is open the level frame ($01:8487 JSR $84D7 .. $01:8493) is skipped, which
  * freezes every object and the clock; the sprite buffer of the last frame stays
  * up, so the scene is still drawn behind the panel.
@@ -14,17 +14,27 @@
  *   costumes    $02C1-$02C3 = 1 (ownership is shared by both players)
  *   coins       $02A8-$02AA = 9,9,9 (shared)
  *   same input  P2 reads P1's pad (coop.c select_pad2), global
+ *   colisao     debug view of tile / body collision (src/debug_collision.c)
+ *
+ * Level row (FASE): Left/Right walk every world/area pair, Return warps. The
+ * warp runs at the top of the level frame ($01:8487, task 0): world $02AB,
+ * area $02AC, entry door $0373 = 0 and the stage id $02AD (the level start
+ * does not recompute it: $01:819E, $02AD = $00:B79E[$00:B79E[world] + area]),
+ * then the game's own 1P restart, JML $01:9547 with A = $D4 (-> $01:8145:
+ * status refill, then the level start $01:8345). No life is taken.
  *
  * Load slot 10 of the host moved to Ctrl+F10 (config.ini) so F10 is free.
  *
  * Dev aids: MQ_CHEATS=<hex flags> turns cheats on at boot (see bit layout in
- * flag_bit), MQ_CHEATS_MENU=<frame> opens the panel at that frame (headless screenshots).
+ * flag_bit), MQ_CHEATS_MENU=<frame> opens the panel at that frame (headless screenshots),
+ * MQ_CHEATS_WARP=<frame>:<index> warps to level <index> of the FASE list.
  */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "common_rtl.h"
+#include "cpu_state.h"
 #include "snes/interp_bridge.h"
 #include "snes_overlay_draw.h"
 
@@ -37,7 +47,7 @@ uint8_t *MickeyCoopP2Lives(void);
 uint8_t *MickeyCoopP2Record(void);
 uint8_t *MickeyCoopP2HurtTimer(void);
 
-enum { R_INVINCIBLE, R_LIVES, R_POWER, R_COSTUMES, R_COINS, R_SAMEINPUT, R_COUNT };
+enum { R_INVINCIBLE, R_LIVES, R_POWER, R_COSTUMES, R_COINS, R_SAMEINPUT, R_COLTILES, R_COLBODIES, R_LEVEL, R_COUNT };
 /* shared rows have one switch, per-player rows have one per player */
 static const struct { const char *label; int per_player; } kRows[R_COUNT] = {
     [R_INVINCIBLE] = { "INVULNERAVEL",       1 },
@@ -46,7 +56,15 @@ static const struct { const char *label; int per_player; } kRows[R_COUNT] = {
     [R_COSTUMES]   = { "TODAS AS ROUPAS",    0 },
     [R_COINS]      = { "MOEDAS INFINITAS",   0 },
     [R_SAMEINPUT]  = { "P2 COPIA O INPUT P1", 0 },
+    [R_COLTILES]   = { "COLISAO TILES",      0 },
+    [R_COLBODIES]  = { "COLISAO PERSONAGENS", 0 },
+    [R_LEVEL]      = { "FASE",               0 },
 };
+
+/* world/area pairs from the ROM table at $00:B79E (filled at ROM load) */
+#define MAX_LEVELS 64
+static struct { uint8_t world, area, stage; } s_levels[MAX_LEVELS];
+static int s_nlevels, s_level, s_warp = -1;
 
 static int s_open, s_row, s_col;
 static uint32_t s_flags;                       /* bit (row*2 + player) */
@@ -69,12 +87,31 @@ static int edge(int scancode, uint8_t *prev)
     return e;
 }
 
+/* Down state of the key that types ' on the active layout, wherever it is. */
+static int quote_down(void)
+{
+    int n = 0;
+    const uint8_t *k = (const uint8_t *)SDL_GetKeyboardState(&n);
+    if (!k) return 0;
+    for (int sc = 0; sc < n; sc++) {
+        if (!k[sc]) continue;
+#if SDL_MAJOR_VERSION >= 3
+        if (SDL_GetKeyFromScancode((SDL_Scancode)sc, 0, false) == '\'') return 1;
+#else
+        if (SDL_GetKeyFromScancode((SDL_Scancode)sc) == '\'') return 1;
+#endif
+    }
+    return key_down(SDL_SCANCODE_APOSTROPHE) | key_down(SDL_SCANCODE_GRAVE);
+}
+
 static void poll_keys(void)
 {
-    static uint8_t pF10, pEsc, pUp, pDn, pLt, pRt, pRet, pSp;
+    static uint8_t pF10, pF10b, pEsc, pUp, pDn, pLt, pRt, pRet, pSp;
     int shiftctrl = key_down(SDL_SCANCODE_LSHIFT) | key_down(SDL_SCANCODE_RSHIFT)
                   | key_down(SDL_SCANCODE_LCTRL) | key_down(SDL_SCANCODE_RCTRL);
-    int f10 = edge(SDL_SCANCODE_F10, &pF10) && !shiftctrl;
+    /* ' key: US layout = APOSTROPHE, ABNT2 = the key left of 1 (US grave position) */
+    int q = quote_down(), f10 = q && !pF10 && !shiftctrl;
+    pF10 = (uint8_t)q; (void)pF10b;
     int esc = edge(SDL_SCANCODE_ESCAPE, &pEsc);
     int up = edge(SDL_SCANCODE_UP, &pUp), dn = edge(SDL_SCANCODE_DOWN, &pDn);
     int lt = edge(SDL_SCANCODE_LEFT, &pLt), rt = edge(SDL_SCANCODE_RIGHT, &pRt);
@@ -85,6 +122,12 @@ static void poll_keys(void)
     if (esc) { s_open = 0; return; }
     if (up) s_row = (s_row + R_COUNT - 1) % R_COUNT;
     if (dn) s_row = (s_row + 1) % R_COUNT;
+    if (s_row == R_LEVEL) {
+        if (s_nlevels && lt) s_level = (s_level + s_nlevels - 1) % s_nlevels;
+        if (s_nlevels && rt) s_level = (s_level + 1) % s_nlevels;
+        if (s_nlevels && ok) { s_warp = s_level; s_open = 0; }
+        return;
+    }
     if (lt) s_col = 0;
     if (rt) s_col = 1;
     if (ok) s_flags ^= 1u << flag_bit(s_row, s_col);
@@ -109,6 +152,7 @@ static void apply_player(int p, uint8_t *st, uint8_t *lives, uint8_t *rec, uint8
 }
 
 static int s_open_at = -1;
+static int s_warp_at = -1, s_warp_idx;      /* MQ_CHEATS_WARP=<frame>:<index> */
 
 /* The costume bar state, as the level start builds it ($01:F560) from the
  * owned costumes: $0336 = highest owned, $0335 = next index to check, the bar
@@ -139,7 +183,9 @@ static void costume_bar_init(void)
 void MickeyCheatsBeforeFrame(void)
 {
     static int frame;
-    if (s_open_at >= 0 && ++frame == s_open_at) s_open = 1;
+    ++frame;
+    if (s_open_at >= 0 && frame == s_open_at) s_open = 1;
+    if (s_warp_at >= 0 && frame >= s_warp_at && s_nlevels) { s_warp = s_warp_idx % s_nlevels; s_warp_at = -1; }
     poll_keys();
     g_mickey_mirror_input = is_on(R_SAMEINPUT, 0);
     if (!s_flags) return;
@@ -157,10 +203,30 @@ void MickeyCheatsBeforeFrame(void)
 
 int MickeyCheatsOpen(void) { return s_open; }
 
+/* collision view (src/debug_collision.c), not a cheat: no RAM writes */
+void MickeyCollisionDraw(uint8_t *dst, size_t pitch, int fw, int fh, int tiles, int bodies);
+int MickeyCollisionViewOn(void) { return any_on(R_COLTILES) | any_on(R_COLBODIES); }
+void MickeyCollisionViewDraw(uint8_t *dst, size_t pitch, int fw, int fh)
+{
+    MickeyCollisionDraw(dst, pitch, fw, fh, any_on(R_COLTILES), any_on(R_COLBODIES));
+}
+
 /* $01:8487 JSR $84D7 (the level frame) .. $01:8496: skip it while open. */
 static void on_level_frame(CpuState *c, uint32_t pc)
 {
-    (void)c; (void)pc;
+    (void)pc;
+    if (s_warp >= 0) {
+        int i = s_warp; s_warp = -1;
+        g_ram[0x02AB] = s_levels[i].world;
+        g_ram[0x02AC] = s_levels[i].area;
+        g_ram[0x02AD] = s_levels[i].stage;
+        g_ram[0x0373] = 0;
+        fprintf(stderr, "cheats: warp to world %d area %d (stage $%02X)\n",
+                s_levels[i].world, s_levels[i].area, s_levels[i].stage);
+        c->A = (uint16_t)((c->A & 0xFF00) | 0xD4);
+        interp_bridge_pre_opcode_redirect(0x019547);
+        return;
+    }
     if (s_open) interp_bridge_pre_opcode_redirect(0x018496);
 }
 
@@ -170,8 +236,28 @@ void MickeyCheatsOnRomLoaded(const uint8_t *rom, size_t size)
     if (f && *f) s_flags = (uint32_t)strtoul(f, NULL, 16);
     if (size > 0x6D32)                              /* $00:ED2A */
         for (int i = 0; i < 4; i++) s_ed2a[i] = (uint16_t)(rom[0x6D2A + i * 2] | rom[0x6D2B + i * 2] << 8);
+    /* $00:B79E: start index per world (7 bytes, rising), then stage ids */
+    if (size > 0x379E + 0x40) {
+        const uint8_t *t = rom + 0x379E;
+        s_nlevels = 0;
+        for (int w = 0; w < 7; w++) {
+            int end = w < 6 ? t[w + 1] : 0x2C;     /* last world: up to the next table */
+            for (int a = 0; t[w] + a < end && s_nlevels < MAX_LEVELS; a++) {
+                s_levels[s_nlevels].world = (uint8_t)w;
+                s_levels[s_nlevels].area = (uint8_t)a;
+                s_levels[s_nlevels].stage = t[t[w] + a];
+                s_nlevels++;
+            }
+        }
+    }
     const char *m = getenv("MQ_CHEATS_MENU");
     if (m && *m) s_open_at = atoi(m);
+    const char *wv = getenv("MQ_CHEATS_WARP");
+    if (wv && *wv && sscanf(wv, "%d:%d", &s_warp_at, &s_warp_idx) != 2) s_warp_at = -1;
+    for (int i = 0; i < s_nlevels; i++)
+        fprintf(stderr, "%s%d:%d-%d/$%02X", i ? " " : "cheats: levels ", i,
+                s_levels[i].world + 1, s_levels[i].area + 1, s_levels[i].stage);
+    if (s_nlevels) fprintf(stderr, "\n");
 
     static const uint8_t jsr[] = { 0x20, 0xD7, 0x84 }, next[] = { 0xAD, 0x7F, 0x03 };
     /* ($01:8487 is file offset 0x8487 in a LoROM image: bank 1, offset - $8000 + $8000) */
@@ -209,6 +295,15 @@ void MickeyCheatsDraw(uint8_t *dst, size_t pitch, int fw, int fh)
         int y = y0 + 22 + r * 14;
         if (r == s_row) snes_ovl_fill_rect(px, stride, fh, x0 + 3, y - 2, w - 6, 12, COL_SEL);
         snes_ovl_draw_text(px, stride, fh, x0 + 8, y, kRows[r].label, COL_TEXT, 1);
+        if (r == R_LEVEL) {
+            char buf[32];
+            if (s_nlevels)
+                snprintf(buf, sizeof buf, "< %d-%d  $%02X >", s_levels[s_level].world + 1,
+                         s_levels[s_level].area + 1, s_levels[s_level].stage);
+            else snprintf(buf, sizeof buf, "-");
+            snes_ovl_draw_text(px, stride, fh, x0 + 100, y, buf, r == s_row ? COL_ON : COL_DIM, 1);
+            continue;
+        }
         for (int p = 0; p < 2; p++) {
             if (!kRows[r].per_player && p == 1) continue;
             int on = is_on(r, p);
@@ -219,5 +314,5 @@ void MickeyCheatsDraw(uint8_t *dst, size_t pitch, int fw, int fh)
                 snes_ovl_stroke_rect(px, stride, fh, cx, y - 2, 17, 13, COL_EDGE);
         }
     }
-    snes_ovl_draw_text(px, stride, fh, x0 + 8, y0 + h - 14, "F10/ESC FECHA  ENTER MARCA", COL_DIM, 1);
+    snes_ovl_draw_text(px, stride, fh, x0 + 8, y0 + h - 14, s_row == R_LEVEL ? "</> ESCOLHE  ENTER VAI" : "'/ESC FECHA  ENTER MARCA", COL_DIM, 1);
 }

@@ -75,6 +75,9 @@ static void GameStateLoadExtra(struct SaveLoadInfo *sli, uint32_t version)
         RtlApplyExecutionState();
 }
 
+void MickeyWsOnStateLoaded(void);
+static void GameOnStateLoaded(uint32_t version) { (void)version; MickeyWsOnStateLoaded(); }
+
 const RtlGameInfo kGameInfo = {
     .title = "magicalqueststarringmickeymousethe",
     .initialize = NULL,
@@ -84,4 +87,5 @@ const RtlGameInfo kGameInfo = {
     .session_reset = &GameSessionReset,
     .state_save_extra = &GameStateSaveExtra,
     .state_load_extra = &GameStateLoadExtra,
+    .on_state_loaded = &GameOnStateLoaded,
 };

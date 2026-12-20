@@ -152,15 +152,37 @@ int MickeyCoopSkinLoad(const char *dir)
 
 int MickeyCoopSkinActive(void) { return S.loaded; }
 /* Start of a host frame: rebuild against the OAM that frame will show. */
-void MickeyCoopSkinRefresh(void) { if (S.loaded) build_objects(); }
+static void skin_commit(void);
+void MickeyCoopSkinRefresh(void) { if (S.loaded) { skin_commit(); build_objects(); } }
 /* `face` as a 64x32 sheet of 16x16 icons: columns left to right = normal,
  * magician, firefighter, climber; top row worn (selected), bottom row grey
  * (not selected: picking / transforming). */
 int MickeyCoopSkinFaceSheet(void) { return s_face && s_face_w >= 64 && s_face_h >= 32; }
 
-/* Called once per simulated frame from the P2 draw hook. */
+/* Called once per simulated frame from the P2 draw hook. The position is
+ * from this frame's camera, but the sprite buffer and scroll it goes with
+ * reach the PPU only at the next NMI: hold it until then (commit at the next
+ * MickeyCoopSkinRefresh), or she leads the field by one frame of camera
+ * motion and jitters whenever P1 walks or jumps. */
+static struct { int pend, valid, x, y, left, state, frame, costume, slot, blink, camx, camy; } Q;
+static int s_camx, s_camy;              /* the camera P.x / P.y are relative to */
+/* The camera (screen origin, $1DB5/$1DB9) the next latch is relative to. */
+void MickeyCoopSkinCam(int cx, int cy) { Q.camx = cx; Q.camy = cy; }
+/* o is P2's body: give the camera its position is relative to. */
+int MickeyCoopSkinP2Cam(const PpuExtraObject *o, int *cx, int *cy);
 void MickeyCoopSkinLatch(int valid, int screen_x, int screen_y, int face_left, int state, int frame, int costume, int slot, int blink)
 {
+    Q.pend = 1; Q.valid = valid; Q.x = screen_x; Q.y = screen_y; Q.left = face_left;
+    Q.state = state; Q.frame = frame; Q.costume = costume; Q.slot = slot; Q.blink = blink;
+}
+
+static void skin_commit(void)
+{
+    if (!Q.pend) return;
+    Q.pend = 0;
+    s_camx = Q.camx; s_camy = Q.camy;
+    int valid = Q.valid, screen_x = Q.x, screen_y = Q.y, face_left = Q.left;
+    int state = Q.state, frame = Q.frame, costume = Q.costume, slot = Q.slot, blink = Q.blink;
     P.slot = slot & 0x7F; P.blink = blink; P.frames++;
     P.frame = frame & 0xFF;
     P.costume = costume >= 0 && costume < MAX_COSTUMES ? costume : 0;
@@ -171,7 +193,6 @@ void MickeyCoopSkinLatch(int valid, int screen_x, int screen_y, int face_left, i
         warned[state & 0xFF] = 1;
         fprintf(stderr, "coop-skin: no frames for state.%02X (using default)\n", state & 0xFF);
     }
-    build_objects();
 }
 
 
@@ -190,10 +211,15 @@ int MickeyCoopDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field, int fw
 int MickeyDevShotEnabled(void) { const char *d = getenv("MQ_COOP_SHOT_DIR"); return d && *d; }
 void MickeyDevShot(const uint8_t *dst, size_t pitch, int fw, int fh)
 {
-    static int init, on; static char dir[512]; static unsigned n;
-    if (!init) { const char *d = getenv("MQ_COOP_SHOT_DIR"); on = d && *d; if (on) snprintf(dir, sizeof dir, "%s", d); init = 1; }
-    if (!on || (n++ % 30)) return;
-    char path[600]; snprintf(path, sizeof path, "%s/shot_%05u.bmp", dir, n / 30);
+    static int init, on, every = 30; static char dir[512]; static unsigned n;
+    if (!init) {
+        const char *d = getenv("MQ_COOP_SHOT_DIR"), *e = getenv("MQ_COOP_SHOT_EVERY");
+        on = d && *d; if (on) snprintf(dir, sizeof dir, "%s", d);
+        if (e && atoi(e) > 0) every = atoi(e);     /* MQ_COOP_SHOT_EVERY=1: every frame */
+        init = 1;
+    }
+    if (!on || (n++ % (unsigned)every)) return;
+    char path[600]; snprintf(path, sizeof path, "%s/shot_%05u.bmp", dir, n / (unsigned)every);
     FILE *f = fopen(path, "wb"); if (!f) return;
     uint32_t sz = 54 + (uint32_t)fw * fh * 4;
     uint8_t h[54] = { 'B','M' };
@@ -215,6 +241,15 @@ void MickeyDevShot(const uint8_t *dst, size_t pitch, int fw, int fh)
 #define P2_MAX_H 128
 static uint16_t s_p2px[P2_MAX_W * P2_MAX_H], s_facepx[16 * 16];
 
+
+/* The HUD face is the one extra object that does not move with a camera. */
+int MickeyCoopSkinIsHud(const PpuExtraObject *o) { return o->pixels == s_facepx; }
+int MickeyCoopSkinP2Cam(const PpuExtraObject *o, int *cx, int *cy)
+{
+    if (o->pixels != s_p2px) return 0;
+    *cx = s_camx; *cy = s_camy;
+    return 1;
+}
 
 static uint16_t rgb15(uint32_t r, uint32_t g, uint32_t b) { return (uint16_t)(0x8000 | r >> 3 | (g >> 3) << 5 | (b >> 3) << 10); }
 
@@ -322,37 +357,102 @@ static int build_face(PpuExtraObject *o)
     return 1;
 }
 
-/* Respawn balloon (coop.c): a round balloon with a shine, a knot and a
- * string down to the player's hands at (x, y). P1 red, P2 pink. */
-#define BAL_W 16
-#define BAL_H 32
+/* Respawn balloon (coop.c): the player is hidden and the balloon takes his
+ * place, about his size, with his normal-outfit face in the middle, a knot
+ * and a short string. (x, y) = the player's feet. P1 red, P2 pink. */
+#define BAL_W 32
+#define BAL_H 48
+#define BAL_BODY 36                         /* rows of the round part */
 static uint16_t s_balpx[2][BAL_W * BAL_H];
 static struct { int on, x, y, blink; } s_bal[2];
 static unsigned s_bal_tick;
+
+/* Mickey's HUD face from VRAM: BG3 (2bpp) tiles $6C $6D / $7C $7D,
+ * palette 0 (coop.c kIcon[0]). 0 = transparent. */
+static int mickey_face(uint16_t *dst)
+{
+    if (!g_ppu) return 0;
+    uint16_t base = (uint16_t)PPU_bgTileAdr(g_ppu, 2);
+    int any = 0;
+    for (int y = 0; y < 16; y++)
+        for (int x = 0; x < 16; x++) {
+            int tile = 0x6C + (y >> 3) * 0x10 + (x >> 3);
+            uint16_t w = g_ppu->vram[(uint16_t)(base + tile * 8 + (y & 7)) & 0x7FFF];
+            int b = 7 - (x & 7);
+            int c = ((w >> b) & 1) | (((w >> (8 + b)) & 1) << 1);
+            dst[y * 16 + x] = c ? (uint16_t)(g_ppu->cgram[c] | 0x8000) : 0;
+            any |= c;
+        }
+    return any;
+}
+
+/* Minnie's normal-outfit face, as the HUD draws it (build_face). */
+static int minnie_face(uint16_t *dst)
+{
+    const uint8_t *src = s_face; int sw0 = s_face_w, sh0 = s_face_h, ox = 0, oy = 0, side = s_face_w;
+    if (!src) {
+        const Sheet *sh = &S.sh[0];
+        if (!sh->px) return 0;
+        int x0 = sh->bx0[0], x1 = sh->bx1[0], y0 = -1;
+        for (int y = 0; y < S.cell_h && y0 < 0; y++)
+            for (int x = x0; x < x1; x++)
+                if (sh->px[((size_t)y * sh->w + x) * 4 + 3] >= 128) { y0 = y; break; }
+        if (y0 < 0) return 0;
+        src = sh->px; sw0 = sh->w; sh0 = sh->h;
+        side = (x1 - x0) * 3 / 4; ox = (x0 + x1) / 2 - side / 2; oy = y0;
+    }
+    if (MickeyCoopSkinFaceSheet()) side = 16;
+    if (side <= 0) return 0;
+    for (int y = 0; y < 16; y++)
+        for (int x = 0; x < 16; x++) {
+            int u = ox + x * side / 16, v = oy + y * side / 16;
+            uint16_t c = 0;
+            if (u >= 0 && u < sw0 && v >= 0 && v < sh0) {
+                const uint8_t *p = src + ((size_t)v * sw0 + u) * 4;
+                if (p[3] >= 128) c = rgb15(p[0], p[1], p[2]);
+            }
+            dst[y * 16 + x] = c;
+        }
+    return 1;
+}
 
 static void balloon_pixels(int idx)
 {
     static const uint8_t body[2][3] = { { 0xE8, 0x30, 0x30 }, { 0xF8, 0x70, 0xC0 } };
     const uint8_t *c = body[idx & 1];
     uint16_t fill = rgb15(c[0], c[1], c[2]);
-    uint16_t dark = rgb15(c[0] / 2, c[1] / 2, c[2] / 2);
+    uint16_t dark = rgb15(c[0] * 2 / 3, c[1] * 2 / 3, c[2] * 2 / 3);
     uint16_t line = rgb15(0x30, 0x18, 0x18);
     uint16_t shine = rgb15(0xFF, 0xF0, 0xF0);
     uint16_t *px = s_balpx[idx & 1];
     memset(px, 0, sizeof s_balpx[0]);
-    for (int y = 0; y < 20; y++)
+    const float rx = BAL_W / 2.0f, ry = BAL_BODY / 2.0f;
+    for (int y = 0; y < BAL_BODY; y++)
         for (int x = 0; x < BAL_W; x++) {
-            float dx = (x + 0.5f - 8.0f) / 7.5f, dy = (y + 0.5f - 10.0f) / 10.0f;
+            float dx = (x + 0.5f - rx) / (rx - 0.5f), dy = (y + 0.5f - ry) / ry;
             float d = dx * dx + dy * dy;
             if (d > 1.0f) continue;
-            uint16_t v = d > 0.78f ? line : (dx + dy > 0.55f ? dark : fill);
+            uint16_t v = d > 0.86f ? line : (dx + dy > 0.75f ? dark : fill);
             px[y * BAL_W + x] = v;
         }
-    px[4 * BAL_W + 4] = px[4 * BAL_W + 5] = px[5 * BAL_W + 4] = px[6 * BAL_W + 4] = shine;
-    px[20 * BAL_W + 7] = px[20 * BAL_W + 8] = dark;                 /* knot */
-    px[21 * BAL_W + 6] = px[21 * BAL_W + 7] = px[21 * BAL_W + 8] = px[21 * BAL_W + 9] = dark;
-    for (int y = 22; y < BAL_H; y++)                                /* string */
-        px[y * BAL_W + 8 + ((y / 3) & 1)] = line;
+    for (int i = 0; i < 4; i++) {                                   /* shine */
+        px[(5 + i) * BAL_W + 7] = px[(5 + i) * BAL_W + 8] = shine;
+        if (i < 3) px[5 * BAL_W + 9 + i] = shine;
+    }
+    /* the face, in the middle of the round part */
+    uint16_t face[256];
+    int ok = idx == 1 && MickeyCoopSkinActive() ? minnie_face(face) : mickey_face(face);
+    if (ok) {
+        int fx = (BAL_W - 16) / 2, fy = (BAL_BODY - 16) / 2;
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 16; x++)
+                if (face[y * 16 + x]) px[(fy + y) * BAL_W + fx + x] = face[y * 16 + x];
+    }
+    int k = BAL_BODY, m = BAL_W / 2;
+    px[k * BAL_W + m - 1] = px[k * BAL_W + m] = dark;               /* knot */
+    for (int i = -2; i < 2; i++) px[(k + 1) * BAL_W + m + i] = dark;
+    for (int y = k + 2; y < BAL_H; y++)                             /* string */
+        px[y * BAL_W + m + ((y / 3) & 1)] = line;
 }
 
 void MickeyCoopBalloon(int idx, int on, int sx, int sy, int blink)
@@ -366,13 +466,12 @@ void MickeyCoopBalloon(int idx, int on, int sx, int sy, int blink)
 
 static int build_balloon(PpuExtraObject *o, int idx)
 {
-    static int made[2];
     if (!s_bal[idx].on) return 0;
     if (s_bal[idx].blink && (s_bal_tick & 4)) return 0;
-    if (!made[idx]) { balloon_pixels(idx); made[idx] = 1; }
+    balloon_pixels(idx);                    /* the face's VRAM / palette can change */
     memset(o, 0, sizeof *o);
     o->x = s_bal[idx].x - BAL_W / 2;
-    o->y = s_bal[idx].y - BAL_H;
+    o->y = s_bal[idx].y - BAL_H + 8;        /* round part over the body, string below the feet */
     o->width = BAL_W; o->height = BAL_H; o->stride = BAL_W;
     o->priority = 2; o->oamSlot = 0; o->order = 2;
     o->pixels = s_balpx[idx];

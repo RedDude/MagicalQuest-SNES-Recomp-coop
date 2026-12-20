@@ -42,6 +42,7 @@ add_executable(MagicalQuestStarringMickeyMouseTheSNESRecomp
     src/coop.c
     src/coins.c
     src/cheats.c
+    src/debug_collision.c
     src/run.c
     src/widescreen.c
     src/coop_skin.c

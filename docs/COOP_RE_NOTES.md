@@ -218,3 +218,8 @@ Not tested in play yet: the door pass for P2 (needs a level with a door and P2 s
 - **Heart containers** raise `$02B0` of whoever touched them; co-op now gives the other player the same max (and fills the new hearts).
 - **BG streaming** (for widescreen): layer records at `$1AB6 + n*$156` (`$01:C11D`), `+$4F` on, `+$2E` tilemap base, `+$3B`/`+$3F` camera, `+$34`/`+$36` last streamed, `+$28` column length, `+$2A` row length. Edge trackers at `+$00`/`+$0A`/`+$14`/`+$1E` (left/right column, top/bottom row), 10 bytes: VRAM word address, block-table index (`$7F:FC00`, `$20` a block row, blocks 256 px), offset in the block (`$20` a metatile row), quarter (bit 1 right, bit 2 bottom). Column build `$01:C201`, steps `$01:C3B9` (left) / `$01:C3F7` (right). Metatiles: word `[$7F:block+off] | $8000` → 4 tile words in bank `$0B`. The left tracker sits 2 columns left of the camera, the right 34 to the right. NMI column upload: `$00:87A1` from entries at `$1A09 + n*$10`.
 - BG1SC = `$49` (64x32 at `$4800`), BG2SC = `$41` (64x32 at `$4000`) in 1-1.
+
+## Title screen (for scripted boots, tools/dev/boot_2p.txt)
+
+- `$012B` (word): title task resume PC in bank $00. `$9AD3` = waiting on PRESS START, `$9B2F` = 1P/2P/OPTIONS menu.
+- `$0400`: menu cursor, 0 = 1P GAME, 1 = 2P GAME, 2 = OPTIONS.

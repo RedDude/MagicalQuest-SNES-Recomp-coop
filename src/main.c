@@ -68,6 +68,8 @@ int  MickeyCoopEnabled(void);   /* src/coop.c */
 void MickeyCheatsBeforeFrame(void);                                  /* src/cheats.c */
 int  MickeyCheatsOpen(void);
 void MickeyCheatsDraw(uint8_t *dst, size_t pitch, int fw, int fh);
+int  MickeyCollisionViewOn(void);
+void MickeyCollisionViewDraw(uint8_t *dst, size_t pitch, int fw, int fh);
 void MickeyCheatsOnRomLoaded(const uint8_t *rom, size_t size);
 void MickeyCoopHudFrame(void);
 void MickeyCoopSkinRefresh(void);
@@ -80,6 +82,11 @@ static void MickeyBeforeRunFrame(void)
     }
     /* Co-op has no level clock: hold it, and the HUD hides it. */
     if (freeze || MickeyCoopEnabled()) g_ram[0x0360] = 0x40;
+    {   /* Dev aid: MQ_LOADSTATE=<slot> loads that save state on frame 60. */
+        static int n;
+        const char *ls = getenv("MQ_LOADSTATE");
+        if (ls && *ls && ++n == 60) RtlSaveLoad(kSaveLoad_Load, atoi(ls));
+    }
     MickeyCoopHudFrame();
     MickeyCheatsBeforeFrame();
     MickeyCoopSkinRefresh();
@@ -102,8 +109,16 @@ static void MickeyBeforeRunFrame(void)
 void MickeyCoopOnRomLoaded(uint8_t *rom, size_t size);   /* src/coop.c */
 void MickeyCoinsOnRomLoaded(uint8_t *rom, size_t size);  /* src/coins.c */
 void MickeyRunOnRomLoaded(const uint8_t *rom, size_t size);   /* src/run.c */
+extern uint8_t g_fastrom_emu;                            /* snesrecomp cpu_state.h */
 static void MickeyOnRomLoaded(const uint8_t *rom_const, size_t size)
 {
+    /* FastROM timing is required: with ROM at 8 clocks the extra co-op work
+     * (P2 turns, swaps, hooks) pushes frames into lag from a fresh game and
+     * breaks the HUD and co-op. config.ini FastROM=0 is ignored. */
+    if (!g_fastrom_emu) {
+        fprintf(stderr, "FastROM=0 ignored: required by this build\n");
+        g_fastrom_emu = 1;
+    }
     MickeyCoopOnRomLoaded((uint8_t *)rom_const, size);
     MickeyCoinsOnRomLoaded((uint8_t *)rom_const, size);
     MickeyCheatsOnRomLoaded(rom_const, size);
@@ -148,23 +163,46 @@ int MickeyCoopSkinActive(void);                                   /* src/coop_sk
 int MickeyDevShotEnabled(void);
 void MickeyDevShot(const uint8_t *dst, size_t pitch, int fw, int fh);
 int MickeyCoopDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field, int fw, int fh, double alpha);
+int MickeyCoopSplitActive(void);
+int MickeyWsTakeJump(void);                                      /* src/widescreen.c */                                  /* src/coop.c */
+void MickeyCoopSplitDraw(uint8_t *dst, size_t pitch, int fw, int fh);
+void MickeyCoopView2Render(void);                                 /* src/coop.c */
+void MickeyCoopCycReport(void);
+static void MickeyEndSimFrame(const uint8_t *field, unsigned number) { (void)field; (void)number; MickeyCoopView2Render(); MickeyCoopCycReport(); }
 static int MickeyDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field, int fw, int fh, double alpha)
 {
     int open = MickeyCheatsOpen();
     int shot = MickeyDevShotEnabled();
     int blank = MickeyWsBlankMargins(NULL, 0, fw, 0);         /* outside a level, wide frame */
-    if (!MickeyCoopSkinActive() && !open && !shot && !blank) return 0;   /* host copies the PPU frame */
+    int split = MickeyCoopSplitActive();
+    int colv = MickeyCollisionViewOn();
+    /* The frame the camera jumped (widescreen.c on_stream): the last picture again. */
+    static uint8_t *last; static size_t last_sz; static int last_ok;
+    size_t need = (size_t)fw * fh * 4;
+    if (MickeyWsTakeJump() && last_ok && last_sz == need) {
+        for (int y = 0; y < fh; y++) memcpy(dst + (size_t)y * pitch, last + (size_t)y * fw * 4, (size_t)fw * 4);
+        return 1;
+    }
+    if (last_sz != need) { free(last); last = (uint8_t *)malloc(need); last_sz = last ? need : 0; last_ok = 0; }
+    if (!MickeyCoopSkinActive() && !open && !shot && !blank && !split && !colv) {
+        if (last) { memcpy(last, field, need); last_ok = 1; }
+        return 0;                                  /* host copies the PPU frame */
+    }
     if (MickeyCoopSkinActive()) MickeyCoopDrawFrame(dst, pitch, field, fw, fh, alpha);
     else for (int y = 0; y < fh; y++) memcpy(dst + (size_t)y * pitch, field + (size_t)y * fw * 4, (size_t)fw * 4);
+    MickeyCollisionViewDraw(dst, pitch, fw, fh);
     MickeyWsBlankMargins(dst, pitch, fw, fh);
+    MickeyCoopSplitDraw(dst, pitch, fw, fh);
     MickeyCheatsDraw(dst, pitch, fw, fh);
     MickeyDevShot(dst, pitch, fw, fh);
+    if (last) { for (int y = 0; y < fh; y++) memcpy(last + (size_t)y * fw * 4, dst + (size_t)y * pitch, (size_t)fw * 4); last_ok = 1; }
     return 1;
 }
 
 static const SnesDesktopHostGame kGameHost = {
     .draw_frame           = MickeyDrawFrame,
     .before_run_frame     = MickeyBeforeRunFrame,
+    .end_sim_frame        = MickeyEndSimFrame,
     .on_rom_loaded        = MickeyOnRomLoaded,
     .display_name        = "Magical Quest Starring Mickey Mouse, The",
     .window_title        = "Magical Quest Starring Mickey Mouse, The",
