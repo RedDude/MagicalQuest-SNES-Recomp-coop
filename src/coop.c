@@ -62,6 +62,12 @@ void swap_record(void)
     memcpy(t, g_ram + REC, REC_LEN);
     memcpy(g_ram + REC, g_ram + CO_REC, REC_LEN);
     memcpy(g_ram + CO_REC, t, REC_LEN);
+    /* Stage $13's ground kind goes by the player's place: a task sets it each
+     * frame from slot 0 ($01:B084: x >= $104 ? 4 (ice) : 2), so with P1
+     * outside the arena P2 fell through its ice. Set it for whoever is in
+     * slot 0 now. */
+    if (g_ram[0x02AD] == 0x13 && (g_ram[0x1998] == 2 || g_ram[0x1998] == 4))
+        g_ram[0x1998] = rd16(REC + 0x0C) >= 0x104 ? 4 : 2;
 }
 
 void swap_bytes(uint32_t a, uint32_t b, uint32_t n)
@@ -198,7 +204,12 @@ static void coop_pre(CpuState *cpu, uint32_t pc24)
     (void)cpu; (void)pc24;
     uint8_t p1_state = g_ram[REC];
     if (g_ram[CO_ESWAP]) { g_ram[CO_ESWAP] = 0; memcpy(g_ram + 0x02D0, g_ram + CO_EPAD, 10); swap_p2_context(); }
-    if (p1_state == 0) {               /* no player (level loading): drop P2 */
+    /* $005C = main task: $BC/$A0/$F8 are the intro cutscenes and the map.
+     * Their "player" is a cutscene actor (x=$FFE0 walking in): a clone of
+     * it carried into the level stuck in its scripted state, off-screen. */
+    uint8_t task = g_ram[0x005C];
+    if (p1_state == 0 || task == 0xBC || task == 0xA0 || task == 0xF8) {
+        /* no player (level loading) or a cutscene: drop P2 */
         g_ram[CO_ACTIVE] = 0;
         death_reset();
     } else if (!g_ram[CO_ACTIVE] && g_ram[0x0288] && !g_ram[CO_L2RESET] && g_ram[CO_PINIT] &&
@@ -451,6 +462,26 @@ static void dbg_lock(CpuState *c, uint32_t pc)
             g_ram[0x1D8D], g_ram[0x1D8F], g_ram[CO_INP2], c->D, rd16(0x049C), rd16(0x049F), rd16(CO_REC + 0x0C), rd16(CO_REC + 0x0F), rd16(0x1AF1), rd16(0x1AF5));
 }
 
+/* $02:F1B0, a level's spawn set-up. The block used to sit at $7F:F800, in
+ * the game's type table that this set-up clears: P2 was wiped and cloned
+ * again on the level's first frame, in Mickey's entry (the drop). At
+ * $7F:EE00 nothing clears it: do it here, keeping what is P2's own
+ * across levels (status, lives, costume, coins high byte). */
+static void on_level_setup(CpuState *c, uint32_t pc)
+{
+    (void)c; (void)pc;
+    if (!g_ram[CO_ACTIVE]) return;
+    if (MickeyWsSpawnRerun()) return;      /* the width changed or a state was loaded: same level, P2 stays */
+    uint8_t keep[0x20];
+    memcpy(keep, g_ram + CO_PSTATE, sizeof keep);       /* $E0-$FF */
+    memset(g_ram + CO_BASE, 0, 0xE0);
+    memcpy(g_ram + CO_PSTATE, keep, sizeof keep);
+    g_ram[CO_HOLD2] = 0; g_ram[CO_FINAL2] = 0; g_ram[CO_SOFT] = 0;
+    memset(g_ram + CO_SAFE, 0, 5);
+    death_reset();
+    fprintf(stderr, "coop: level set-up, P2 cloned again on its first frame\n");
+}
+
 void MickeyCoopOnRomLoaded(uint8_t *rom, size_t size)
 {
     if (!coop_wanted() || size < 0x40000) return;
@@ -520,6 +551,8 @@ void MickeyCoopOnRomLoaded(uint8_t *rom, size_t size)
     interp_bridge_add_pre_opcode_hook(DOOR_DONE_PC, on_door_done);
     interp_bridge_add_pre_opcode_hook(GAMEOVER_PC, on_gameover);
     interp_bridge_add_pre_opcode_hook(PIT_PC, on_pit);
+    interp_bridge_add_pre_opcode_hook(0x01E1B0u, on_pit_test);
+    interp_bridge_add_pre_opcode_hook(0x02F1B0u, on_level_setup);
     if (getenv("MQ_DBG_LOCK")) {
         static const uint32_t k[] = { 0x028818, 0x01E09A, 0x01EB54, 0x01ED0C, 0x01F409, 0x01C7B7, 0x018A35, 0x01D4CF, 0x018A8E, 0x01D4CC, 0x01DF41, 0x01F1A5, 0x0291EA, 0x029206, 0x02B0D4, 0x02B12C,
                                       0x02B2C2, 0x02BACA, 0x02BB4C, 0x039527, 0x03CC37, 0x03E78E, 0x03FD61 };
@@ -575,7 +608,6 @@ void MickeyCoopOnRomLoaded(uint8_t *rom, size_t size)
         if (s_split) {
             interp_bridge_add_pre_opcode_hook(0x01E500u, on_screen_clamp);
             interp_bridge_add_pre_opcode_hook(0x0291DDu, on_lock_wait);
-            for (int i = 0; i < LOCK_N; i++) interp_bridge_add_pre_opcode_hook(k_lock_go[i][0], on_lock_go);
             interp_bridge_add_pre_opcode_hook(0x01853Du, on_build_done);
             interp_bridge_add_pre_opcode_hook(0x019193u, on_offscreen);
             if (getenv("MQ_SP2_DBG")) { interp_bridge_add_pre_opcode_hook(0x02F458u, dbg_alloc); interp_bridge_add_pre_opcode_hook(0x0392B1u, dbg_kill); interp_bridge_add_pre_opcode_hook(0x02F2ECu, dbg_alloc); interp_bridge_add_pre_opcode_hook(0x02F311u, dbg_alloc); interp_bridge_add_pre_opcode_hook(0x0392C9u, dbg_kill); }
@@ -586,7 +618,6 @@ void MickeyCoopOnRomLoaded(uint8_t *rom, size_t size)
                 interp_bridge_add_pre_opcode_hook(0x02F389u, on_spawn_entry);
                 interp_bridge_add_pre_opcode_hook(0x02F489u, on_spawn_fail);
                 interp_bridge_add_pre_opcode_hook(0x039213u, on_range);
-                interp_bridge_add_pre_opcode_hook(0x01E1BAu, on_pit_test);
                 interp_bridge_add_pre_opcode_hook(0x03927Du, on_range_axis);
                 interp_bridge_add_pre_opcode_hook(0x03928Fu, on_range_axis);
             }
@@ -598,6 +629,12 @@ void MickeyCoopOnRomLoaded(uint8_t *rom, size_t size)
             fprintf(stderr, "coop: split screen on\n");
         }
     }
+    /* boss / mid-boss starts: both players, split or not */
+    for (int i = 0; i < LOCK_N; i++) interp_bridge_add_pre_opcode_hook(k_lock_go[i][0], on_lock_go);
+    interp_bridge_add_pre_opcode_hook(0x03DBBDu, on_fight_init);
+    interp_bridge_add_pre_opcode_hook(0x02B082u, on_fight_init);
+    interp_bridge_add_pre_opcode_hook(0x08FCB2u, on_b5_go);
+    interp_bridge_add_pre_opcode_hook(0x02BAC8u, on_scroll_lock);
     interp_bridge_add_pre_opcode_hook(CAM_OUT_PC, on_cam_out);
     interp_bridge_add_pre_opcode_hook(CAM_OUT2_PC, on_cam_out);
     load_skin();

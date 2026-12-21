@@ -91,10 +91,13 @@ static int ws_on(void)
 
 static void on_spawn_init(CpuState *cpu, uint32_t pc);
 static void on_spawn_step(CpuState *cpu, uint32_t pc);
+static void on_spawn_lists(CpuState *cpu, uint32_t pc);
 static void on_cam_bounds(CpuState *cpu, uint32_t pc);
 void MickeyCamRooms(int *cx, int *cy, int e);   /* coop_split.c */
+int MickeyArenaCam(void);                       /* coop_split.c: the stage's lock, -1 none */
 static void on_stream(CpuState *cpu, uint32_t pc);
 static void on_player_clamp(CpuState *cpu, uint32_t pc);
+static void ws_boss_install(void);
 int MickeyClampIndex(const CpuState *cpu);   /* coop.c */
 void MickeyWsOnRomLoaded(const uint8_t *rom, size_t size)
 {
@@ -104,10 +107,12 @@ void MickeyWsOnRomLoaded(const uint8_t *rom, size_t size)
     /* run-time checks inside (split may turn the field on later) */
     interp_bridge_add_pre_opcode_hook(0x01C57Au, on_cam_bounds);
     interp_bridge_add_pre_opcode_hook(0x01C119u, on_stream);
+    ws_boss_install();
     interp_bridge_add_pre_opcode_hook(0x01E500u, on_player_clamp);
     /* always: co-op split turns the wide field on after load (checks s_extra) */
     interp_bridge_add_pre_opcode_hook(0x02F1B0u, on_spawn_init);
     interp_bridge_add_pre_opcode_hook(0x02F21Du, on_spawn_step);
+    interp_bridge_add_pre_opcode_hook(0x02F1C0u, on_spawn_lists);
     if (ws_on()) fprintf(stderr, "widescreen: enabled\n");
 }
 
@@ -125,12 +130,27 @@ static int s_boss, s_lock_prev, s_table_extra;
  * still visible (MickeyWsExtra). */
 #define EASE_FRAMES 40
 static int s_ease_t, s_bar, s_full;
+/* The instructions that set the lock for a fight ($02:91EA mid-bosses, $03:E78E
+ * and $CC37 stage bosses, $02:B0D4/$B12C/$B2C2 stage $1F, $02:BACA stage $08):
+ * in co-op $02B1 is P1's, 0 when he is out and P2 starts the fight alone. */
+static const uint32_t k_lock_set[] = { 0x0291EAu, 0x03E78Eu, 0x03CC37u, 0x02B0D4u, 0x02B12Cu, 0x02B2C2u, 0x02BACAu };
+static int s_lock_set;
+static void on_lock_set(CpuState *cpu, uint32_t pc) { (void)cpu; (void)pc; s_lock_set = 1; }
+static void ws_boss_install(void)
+{
+    for (unsigned i = 0; i < sizeof k_lock_set / sizeof *k_lock_set; i++) interp_bridge_add_pre_opcode_hook(k_lock_set[i], on_lock_set);
+}
+#define FINAL_STAGE 0x1B      /* the last boss: one screen, never sets $1D8D */
+static int level_up(void);
 static void boss_frame(void)
 {
     int lock = g_ram[0x1D8D];
-    if (!lock) s_boss = 0;
+    if (g_ram[0x02AD] == FINAL_STAGE && level_up()) s_boss = 1;
+    else if (!lock) s_boss = 0;
+    else if (s_lock_set) s_boss = 1;
     else if (!s_lock_prev) s_boss = g_ram[0x02B1] != 0 || lock >= 2;
     s_lock_prev = lock;
+    s_lock_set = 0;
 }
 int MickeyWsBoss(void) { return s_boss; }
 
@@ -498,6 +518,18 @@ static void on_cam_bounds(CpuState *cpu, uint32_t pc)
 {
     (void)cpu; (void)pc;
     int m = s_extra;
+    /* A fight: the wide field keeps the camera a margin away from missing
+     * pages, so the lock could close with it past the arena (stage $05:
+     * $600 for $530, stage $01: $C40 for $C00) and the 4:3 picture showed
+     * the wrong place. Ease it onto the arena while the bars close. */
+    if (s_boss && s_full > 0 && g_ram[0x1D8D]) {
+        int a = MickeyArenaCam(), c = rd16(0x1AF1);
+        if (a >= 0 && c != a) {
+            c = c > a ? (c - a > 3 ? c - 3 : a) : (a - c > 3 ? c + 3 : a);
+            g_ram[0x1AF1] = (uint8_t)c; g_ram[0x1AF2] = (uint8_t)(c >> 8);
+        }
+        return;
+    }
     if (m <= 0 || g_ram[0x1D8D]) return;   /* not s_level: from the level's first frame */
     int cam = rd16(0x1AF1), cmax = rd16(0x1D82);
     /* A stage boss's controller (kind $6C) waits for the camera to reach the
@@ -511,9 +543,15 @@ static void on_cam_bounds(CpuState *cpu, uint32_t pc)
     /* nor the pages the level lacks (a room's missing corner, 1-2's lower
      * right): the margins would show them. P2's camera does the same
      * (coop_split.c cam_rooms). */
-    int camy = rd16(0x1AF5);
+    /* The game clamps y only after this ($01:C57D): a player high up makes it
+     * negative here, which read as a missing page and threw the camera a
+     * screen back (stage $05's top: its mid-boss never started). */
+    int camy = (int16_t)rd16(0x1AF5), ymax = rd16(0x1D84);
+    if (camy > ymax) camy = ymax;
+    if (camy < 0) camy = 0;
+    int camy0 = camy;
     if (s_level) MickeyCamRooms(&cam, &camy, m);   /* the title has no room table: it broke the menu */
-    if (camy != rd16(0x1AF5)) {
+    if (camy != camy0) {
         g_ram[0x1AF5] = (uint8_t)camy; g_ram[0x1AF6] = (uint8_t)(camy >> 8);
         s_snap = 1;                            /* rows jump: rebuild them */
     }
@@ -551,11 +589,26 @@ static void on_player_clamp(CpuState *cpu, uint32_t pc)
  * Then run the set-up instead (same entry/exit: RTL): it puts the edges
  * at the current width and spawns what lies between; objects that are
  * already out are skipped by their flag ($7E:C700). */
+static uint8_t s_spawn_flags[0x100];
+static int s_spawn_rerun;
+int MickeyWsSpawnRerun(void) { return s_spawn_rerun; }      /* coop.c: not a new level */
+/* $02:F1C0, the set-up's lists are built. It cleared the entries' flags too
+ * ($02:F3E4: $7E:C500-$C7FF), "used up for good" (bit 7) included: when the
+ * width came back after a fight, the beaten mid-boss spawned again. */
+static void on_spawn_lists(CpuState *cpu, uint32_t pc)
+{
+    (void)cpu; (void)pc;
+    if (!s_spawn_rerun) return;
+    s_spawn_rerun = 0;
+    memcpy(g_ram + 0xC700, s_spawn_flags, sizeof s_spawn_flags);
+}
 static void on_spawn_step(CpuState *cpu, uint32_t pc)
 {
     (void)cpu; (void)pc;
     if (!s_respawn) return;
     s_respawn = 0;
+    memcpy(s_spawn_flags, g_ram + 0xC700, sizeof s_spawn_flags);
+    s_spawn_rerun = 1;
     interp_bridge_pre_opcode_redirect(0x02F1B0u);
 }
 
@@ -570,7 +623,9 @@ void MickeyWsBeforeFrame(void)
         s_bar = s_extra > 0 ? (int)(s_full * sm / 1000) : 0;
         if (s_bar > s_extra) s_bar = s_extra;
     }
-    if (!s_boss) s_table_extra = ws_on() ? s_extra : 0;   /* a fight keeps the tables as they were */
+    /* a fight keeps the tables as they were; s_full, not s_extra: that is
+     * still 0 on the first frame after one */
+    if (!s_boss) s_table_extra = ws_on() ? s_full : 0;
     patch_tables(s_table_extra);
     s_level = s_extra > 0 && level_up();
     if (s_level && g_ppu && s_rom) fill_margins(s_extra);
@@ -580,9 +635,48 @@ void MickeyWsBeforeFrame(void)
  * past its ends (the camera is not kept inside yet, e.g. 1-1's "READY"
  * before the camera code runs: there the margin would show wrapped tiles).
  * Returns 1 if it touched dst (dst NULL: would it). */
+int MickeyPageMissing(int x, int y);                 /* coop_split.c */
+/* The pages the level lacks, in the margins of a picture taken from camera
+ * (cam, camy): the game never shows one, and drew block 0's tiles there
+ * (stage $08's shaft, one page wide: a strip of floor and spikes beside
+ * it). Black, like past the level's ends. Returns 1 if there is any. */
+static int blank_pages(uint8_t *dst, size_t pitch, int fw, int fh, int cam, int camy)
+{
+    int m = (fw - 256) / 2, any = 0;
+    if (camy < 0) camy = 0;
+    for (int y = 0; y < 224; ) {
+        int yn = 256 - ((camy + y) & 255) + y;       /* to the page's bottom */
+        if (yn > 224) yn = 224;
+        for (int x = -m; x < 256 + m; ) {
+            if (x == 0) { x = 256; continue; }       /* the 4:3 part is the game's */
+            int xn = x + 256 - ((cam + x) & 255);
+            if (x < 0 && xn > 0) xn = 0;
+            if (xn > 256 + m) xn = 256 + m;
+            if (MickeyPageMissing(cam + x, camy + y)) {
+                any = 1;
+                if (dst) for (int k = y; k < yn && k < fh; k++)
+                    memset(dst + (size_t)k * pitch + (size_t)(x + m) * 4, 0, (size_t)(xn - x) * 4);
+            }
+            x = xn;
+        }
+        y = yn;
+    }
+    return any;
+}
+/* The split's two views (coop_view2.c), from their own cameras. */
+void MickeyWsBlankView(uint32_t *buf, int fw, int fh, int cam, int camy)
+{
+    if (fw <= 256 || !s_level || g_ram[0x1D8D]) return;
+    int m = (fw - 256) / 2, r = cam + m - rd16(0x1D82);
+    if (r > m) r = m;
+    if (r > 0) for (int y = 0; y < fh; y++) memset(buf + (size_t)y * fw + fw - r, 0, (size_t)r * 4);
+    blank_pages((uint8_t *)buf, (size_t)fw * 4, fw, fh, cam, camy);
+}
+
 int MickeyWsBlankMargins(uint8_t *dst, size_t pitch, int fw, int fh)
 {
     if (fw <= 256) return 0;
+    int pages = 0;
     int m = (fw - 256) / 2, l = m, r = m;
     if (s_level) {
         /* the main layer's camera: what the picture was drawn from ($1AF1
@@ -595,7 +689,8 @@ int MickeyWsBlankMargins(uint8_t *dst, size_t pitch, int fw, int fh)
         if (g_ram[0x1D8D]) l = r = 0;             /* boss arenas: as before */
         if (l < s_bar) l = s_bar;                  /* the boss fight's bars (eased) */
         if (r < s_bar) r = s_bar;
-        if (!l && !r) return 0;
+        if (!g_ram[0x1D8D]) pages = blank_pages(dst, pitch, fw, fh, cam, rd16(LAYER0 + 0x3F));
+        if (!l && !r) return pages;
     }
     if (!dst) return 1;
     for (int y = 0; y < fh; y++) {

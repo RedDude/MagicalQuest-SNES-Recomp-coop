@@ -410,6 +410,24 @@ void on_parked(CpuState *cpu, uint32_t pc24)
     int inside = balloon_hits(ox, oy);
     if (dx && (inside || !balloon_hits(bx + dx, by))) bx += dx;
     if (dy && (inside || !balloon_hits(bx, by + dy))) by += dy;
+    /* Nobody alive: the game's camera is off ($01:C4C9 exits), so the
+     * balloon pushes it, 1 px a frame like its own speed, or it could never
+     * rise past the screen's top (1-2's beanstalk, save0). One balloon
+     * leads: P1's, or P2's when P1 is not one. */
+    if (!alive(o) && s_in_level && (p == 0 || pl(0)[PL_PHASE] != PH_BALLOON)) {
+        int e = MickeyWsExtra();
+        int ncx = camx, ncy = camy;
+        if (by < camy + 72) ncy--;
+        else if (by > camy + 184) ncy++;
+        if (bx < camx + 48 - e) ncx--;
+        else if (bx > camx + 208 + e) ncx++;
+        if (ncy > rd16(0x1D84)) ncy = rd16(0x1D84);
+        if (ncx > rd16(0x1D82)) ncx = rd16(0x1D82);
+        if (ncy < 0) ncy = 0;
+        if (ncx < 0) ncx = 0;
+        camx = (uint16_t)ncx; camy = (uint16_t)ncy;
+        wr16(0x1AF1, camx); wr16(0x1AF5, camy);
+    }
     /* inside the split screen's "too far" edges (split_far), with room */
     if (bx < camx + 32 - MickeyWsExtra()) bx = camx + 32 - MickeyWsExtra();
     if (bx > camx + 224 + MickeyWsExtra()) bx = camx + 224 + MickeyWsExtra();

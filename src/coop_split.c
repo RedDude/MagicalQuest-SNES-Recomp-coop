@@ -119,6 +119,22 @@ static int page_missing(int x, int y)
     uint32_t i = 0x1FC22u + (uint32_t)(((y >> 3) & 0x1E0) | ((x >> 7) & 0x1E));
     return (g_ram[i + 1] & 0x80) != 0;
 }
+int MickeyPageMissing(int x, int y) { return page_missing(x, y); }   /* widescreen.c */
+static void cam_rooms_y(int x, int *py)
+{
+    int y = *py;
+    /* The wide camera can straddle a page the 4:3 one never touches (stage
+     * $08's shaft, one page wide: x $60 instead of 0). That is no reason to
+     * move y (it skipped a screen at a time down the shaft): test the page
+     * the 4:3 camera would be on. */
+    int l = page_missing(x, y), r = page_missing(x + 255, y);
+    if (r && !l) x &= ~0xFF;
+    else if (l && !r) x = (x & ~0xFF) + 0x100;
+    if (page_missing(x, y) || page_missing(x + 255, y)) {
+        if (!page_missing(x, y + 256) || !page_missing(x + 255, y + 256)) y = (y & ~0xFF) + 0x100;
+    } else if (page_missing(x, y + 255) || page_missing(x + 255, y + 255)) y &= ~0xFF;
+    *py = y;
+}
 static void cam_rooms(int *px, int *py, int e)
 {
     int x = *px, y = *py;
@@ -126,16 +142,30 @@ static void cam_rooms(int *px, int *py, int e)
     int l = x - e, r = x + 255 + e;
     if (page_missing(l, y) || page_missing(l, y + 255)) {
         int n = (l & ~0xFF) + 0x100;
-        if (!page_missing(n, y) || !page_missing(n, y + 255)) x = n + e;
-    } else if (page_missing(r, y) || page_missing(r, y + 255)) x = (r & ~0xFF) - 256 - e;
-    if (page_missing(x, y) || page_missing(x + 255, y)) {
-        if (!page_missing(x, y + 256) || !page_missing(x + 255, y + 256)) y = (y & ~0xFF) + 0x100;
-    } else if (page_missing(x, y + 255) || page_missing(x + 255, y + 255)) y &= ~0xFF;
+        if (!page_missing(n, y) || !page_missing(n, y + 255)) {
+            x = n + e;
+            if (page_missing(x + 255 + e, y)) x = n;       /* a room narrower than the field */
+        }
+    } else if (page_missing(r, y) || page_missing(r, y + 255)) {
+        x = (r & ~0xFF) - 256 - e;
+        /* one page wide (stage $08's shaft): the camera went to -96 and held
+         * P1 off the screen. Stay on the page, as at 4:3. */
+        if (page_missing(x - e, y)) x += e;
+    }
     *px = x; *py = y;
+    cam_rooms_y(x, py);
 }
 
 /* The same for the game's camera (P1's, or the one view): widescreen.c */
-void MickeyCamRooms(int *cx, int *cy, int e) { cam_rooms(cx, cy, e); }
+void MickeyCamRooms(int *cx, int *cy, int e)
+{
+    /* as $01:C5FB / $C651: x is tested at the y of the frame before ($1D67),
+     * y at the x that leaves. With the new y a step of 6 px down in a
+     * one-page-high room (stage $05's top) threw x a screen back. */
+    int y0 = rd16(0x1D67);
+    cam_rooms(cx, &y0, e);
+    cam_rooms_y(*cx, cy);
+}
 
 void cam2_pos(int *cx, int *cy)
 {
@@ -148,6 +178,10 @@ void cam2_pos(int *cx, int *cy)
     if (xm >= 2 * e) { if (x > xm - e) x = xm - e; if (x < e) x = e; }
     else x = xm / 2;
     if (y > ym) y = ym; if (y < 0) y = 0;
+    /* no page above or below the one she is on: y gives way, not x */
+    int px = rd16(r + 0x0C);
+    if (page_missing(px, y)) { if (!page_missing(px, y + 255)) y = (y & ~0xFF) + 0x100; }
+    else if (page_missing(px, y + 255)) y &= ~0xFF;
     cam_rooms(&x, &y, e);
     *cx = x; *cy = y;
 }
@@ -231,14 +265,19 @@ void on_range_axis(CpuState *c, uint32_t pc)
     redirect(yax ? 0x03929Eu : 0x03928Cu);
 }
 
-/* $01:E1BA, pit test (fallen when y > camera y + $F8): P2 against her own
- * camera. $01:E1C4 = SEP #$20 : RTS, carry clear = fallen. */
+/* $01:E1B0, pit test: fallen when y > limit + $F8, the limit being the
+ * level's lowest camera $1D84, or the camera $1AF5 when $1D8B is set.
+ * $01:E1C4 = SEP #$20 : RTS, carry clear = fallen. In co-op the limit is
+ * always the player's camera (P2's own in split): with the level's bottom
+ * (1-2: $800) a player who fell out of a held camera (rooms, the partner)
+ * kept falling unseen for seconds, then the balloon came back late. */
 void on_pit_test(CpuState *c, uint32_t pc)
 {
     (void)pc;
-    if (!g_ram[CO_INP2] || !cam2_on()) return;
-    int cx, cy;
-    cam2_pos(&cx, &cy);
+    if (!s_coop_on || !g_ram[CO_ACTIVE] || !s_in_level) return;
+    if (g_ram[0x04A0] & 0x80) return;                  /* as $01:E1AB: y < 0, the stock RTS */
+    int cy = rd16(0x1AF5);
+    if (g_ram[CO_INP2] && cam2_on()) { int cx; cam2_pos(&cx, &cy); }
     c->_flag_C = (uint16_t)(cy + 0xF8) >= rd16(0x049F);
     redirect(0x01E1C4);
 }
@@ -442,16 +481,76 @@ void on_lock_wait(CpuState *c, uint32_t pc) { (void)c; (void)pc; s_lockwait_fram
  * fight never starts with the partner left behind. $02:91E8 is the mid-boss
  * controller's "camera reached" exit (its wait: BRK at $02:91E4, then back to
  * the test); the stage bosses wait the same way in bank $03 (k_lock_go). */
-static int both_near(void)
+static int arena_cam(void);
+static int both_near_at(int cam)
 {
     if (!s_coop_on || !g_ram[CO_ACTIVE]) return 1;
-    int e = MickeyWsExtra(), cam = rd16(0x1AF1);
+    int e = MickeyWsExtra(), a = arena_cam();
     for (int p = 0; p < 2; p++) {
         if (!alive(p) || pl(p)[PL_PARKED]) continue;
         int x = rd16(rec_of(p) + 0x0C);
         if (x < cam + 16 - e || x > cam + 240 + e) return 0;
+        /* and inside the arena's own 4:3 screen, not just in the wide
+         * margin before it: in the short stages ($1C, $1D, $1F) the level's
+         * start is in that margin, and one player alone set the fight off */
+        if (a >= 0 && x < a + 8) return 0;
     }
     return 1;
+}
+static int both_near(void) { return both_near_at(rd16(0x1AF1)); }
+
+/* Every camera lock in the game, by stage ($02AD): the camera x its
+ * controller waits for, and the controller's object types while it waits.
+ * (From the object lists at $02:DDF0 and each controller's code; the final
+ * boss, stage $1B, is one screen and has no lock.)
+ *   $74 mid-boss controller, $02:91C9: x = word $00:D448[+$07]
+ *   $B5 its maker in stages $01/$1D, $08:FC74;  $5D in $05/$1C, $03:DBBD
+ *   $49 stage $03's boss, $03:CC22;  $6C the others, $03:E43C
+ *   $94 stage $08's scroll, $02:BA7C;  $8C stages $08/$1F, $02:B082 */
+static const struct { uint8_t stage, types[2]; uint16_t cam; } k_arena[] = {
+    { 0x01, { 0xB5, 0x74 }, 0xC00 }, { 0x03, { 0x49, 0x49 }, 0x100 },
+    { 0x05, { 0x5D, 0x74 }, 0x530 }, { 0x07, { 0x6C, 0x6C }, 0x300 },
+    { 0x08, { 0x8C, 0x8C }, 0x300 }, { 0x0B, { 0x6C, 0x6C }, 0x200 },
+    { 0x0F, { 0x6C, 0x6C }, 0x100 }, { 0x13, { 0x6C, 0x6C }, 0x100 },
+    { 0x1C, { 0x5D, 0x74 }, 0x080 }, { 0x1D, { 0xB5, 0x74 }, 0x080 },
+    { 0x1F, { 0x8C, 0x8C }, 0x080 },
+};
+static int arena_cam(void)                       /* -1: no lock in this stage */
+{
+    for (unsigned i = 0; i < sizeof k_arena / sizeof *k_arena; i++)
+        if (k_arena[i].stage == g_ram[0x02AD]) return k_arena[i].cam;
+    return -1;
+}
+
+int MickeyArenaCam(void) { return arena_cam(); }   /* widescreen.c */
+
+/* Fights that begin when their object spawns, not at the lock (music, the
+ * enemy's entrance): P2's own spawner reached them with P1 far behind, and
+ * the wide spawn window well before the arena. Their first turn ($5D
+ * $03:DBBD, $8C $02:B082) is put off, state $0C = "not started", until P1's
+ * camera is at the lock and both players are there. $03:911B goes on with
+ * the object loop. */
+void on_fight_init(CpuState *c, uint32_t pc)
+{
+    (void)pc;
+    int a = arena_cam();
+    if (!s_coop_on || !g_ram[CO_ACTIVE] || a < 0 || g_ram[0x1D8D]) return;
+    if (rd16(0x1AF1) >= a && both_near()) return;
+    g_ram[c->D] = 0x0C;
+    redirect(0x03911B);
+}
+/* $08:FCB2: stage $01's mid-boss is made when "the player" is past x $C80,
+ * y $800; the object's turn may have seen P2 alone. $FCA0 = its wait. */
+void on_b5_go(CpuState *c, uint32_t pc)
+{
+    (void)c; (void)pc;
+    if (!both_near()) redirect(0x08FCA0);
+}
+/* $02:BAC8: stage $08 locks at camera $300; $BAD0 = the rest of the turn. */
+void on_scroll_lock(CpuState *c, uint32_t pc)
+{
+    (void)c; (void)pc;
+    if (!both_near()) redirect(0x02BAD0);
 }
 
 const uint32_t k_lock_go[LOCK_N][2] = {
@@ -474,11 +573,54 @@ void on_lock_go(CpuState *c, uint32_t pc)
 int lock_pending(void)
 {
     if (g_ram[0x1D8D] || snes_frame_counter - s_lockwait_frame <= 2) return 1;
-    for (int n = 1; n < 31; n++) {
-        uint32_t b = 0x490 + 0x50 * n;
-        if (g_ram[b] && g_ram[b + 6] == 0x6C) return 1;
+    for (unsigned i = 0; i < sizeof k_arena / sizeof *k_arena; i++) {
+        if (k_arena[i].stage != g_ram[0x02AD]) continue;
+        for (int n = 1; n < 31; n++) {
+            uint32_t b = 0x490 + 0x50 * n;
+            if (g_ram[b] && (g_ram[b + 6] == k_arena[i].types[0] || g_ram[b + 6] == k_arena[i].types[1])) return 1;
+        }
     }
     return 0;
+}
+
+/* P1 out, the game's camera is P2's (cx), kept a margin short of the level's
+ * end: where the lock is that end she would never start the fight. Once she
+ * is on the arena's screen, ease from old onto it. */
+int lock_reach_cam(int old, int cx)
+{
+    int a = arena_cam();
+    if (a < 0 || cx >= a || !lock_pending() || !both_near_at(a)) return cx;
+    if (old < cx) old = cx;
+    return old + 3 < a ? old + 3 : a;
+}
+
+/* Everybody on the arena's screen, the lock still waiting: keep the camera's
+ * y off a page the arena lacks above it (stage $07: only y $100 is there).
+ * With y a little less, the room test pushed x back out of the arena, and
+ * the fight never started (P2 alone, P1 out of lives). */
+void lock_cam_y(void)
+{
+    int a = arena_cam();
+    if (!s_in_level || a < 0 || g_ram[0x1D8D] || !lock_pending() || !both_near_at(a)) return;
+    int y = rd16(0x1AF5);
+    if (page_missing(a, y) && !page_missing(a, y + 255)) wr16(0x1AF5, (uint16_t)((y & ~0xFF) + 0x100));
+}
+
+/* One view, stage $08's mid-boss ($8C) waiting, both on its screen: the
+ * midpoint could stop a pixel short of the lock. */
+int lock_pull_cam(int cam)
+{
+    int a = arena_cam();
+    return g_ram[0x02AD] == 0x08 && cam < a && lock_pending() && both_near_at(a) ? a : cam;
+}
+
+/* The camera P1 may take (from old to cam) with a lock ahead: up to it, not
+ * onto it, until the partner would be on the arena's screen too. */
+int lock_hold_cam(int old, int cam)
+{
+    int a = arena_cam();
+    if (a < 0 || cam < a || cam <= old || !lock_pending() || both_near_at(cam)) return cam;
+    return old >= a ? old : a - 1;
 }
 
 int MickeyCoopLockPending(void) { return lock_pending(); }   /* debug_collision.c */
@@ -506,7 +648,11 @@ void on_screen_clamp(CpuState *cpu, uint32_t pc)
         /* P2 is free of P1's screen, but not of the level's ends, nor of
          * P1's screen while a camera lock waits ahead */
         int lo = 16, hi = cmax + 240;
-        if (lock_pending() && hi > cam + 240 + e) hi = cam + 240 + e;   /* not ahead of P1's screen */
+        if (lock_pending()) {                      /* not past P1's screen, nor past the arena's */
+            int a = arena_cam(), h = cam + 240 + e;
+            if (a >= 0 && h < a + 240) h = a + 240;
+            if (hi > h) hi = h;
+        }
         uint32_t a = (uint32_t)cpu->D + 0x0C;
         int x = rd16(a);
         if (x < lo) x = lo;

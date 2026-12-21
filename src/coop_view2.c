@@ -299,7 +299,10 @@ void MickeyCoopView2Render(void)
 
     memcpy(g_ppu, &save, sizeof(Ppu));
     memcpy(g_snes->dma, dsave, sizeof(Dma));
-    (void)fh;
+    /* same cameras as the pixels: the near layer's (P1), plus her shift */
+    int l0x = rd16(0x1AB6 + 0x3B), l0y = rd16(0x1AB6 + 0x3F);
+    MickeyWsBlankView(s_v1buf, fw, fh, l0x, l0y);
+    MickeyWsBlankView(s_v2buf, fw, fh, l0x + dx, l0y + dy);
     s_v1ok = 1; s_v1cx = c1x; s_v1cy = c1y;
     s_v2ok = 1; s_v2w = fw; s_v2dx = dx; s_v2dy = dy; s_v2sx = s_v2sx_pend;
 }

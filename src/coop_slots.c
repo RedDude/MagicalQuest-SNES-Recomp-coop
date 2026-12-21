@@ -232,22 +232,17 @@ static int stage_boss_waiting(void)
     return 0;
 }
 
-void on_cam_out(CpuState *c, uint32_t pc)
+static void cam_out(uint32_t pc)
 {
-    (void)c;
     if (s_cam_hold) {                      /* the camera as it was before the update */
         wr16(0x1AF1, s_hold_cam[0]); wr16(0x1AF5, s_hold_cam[1]);
         return;
     }
     /* Split, a camera lock (boss / mid-boss) ahead: only P1's camera sets it
-     * off, so it does not move on while P2 is off P1's screen. P1 is held at
-     * his screen's edge until she catches up; both start the fight together. */
-    if (s_split && s_in_level && alive(0) && alive(1) && !g_ram[0x1D8D] && lock_pending()) {
-        int e = MickeyWsExtra(), old = rd16(CO_CAM + 5), x2 = rd16(CO_REC + 0x0C);
-        if (x2 < old + 16 - e || x2 > old + 240 + e) {
-            if ((int)rd16(0x1AF1) > old) wr16(0x1AF1, (uint16_t)old);
-        }
-    }
+     * off, so it stops just short of the lock until P2 is there as well;
+     * both start the fight together. */
+    if (s_split && s_in_level && alive(0) && alive(1) && !g_ram[0x1D8D])
+        wr16(0x1AF1, (uint16_t)lock_hold_cam(rd16(CO_CAM + 5), rd16(0x1AF1)));
     /* Split, both players already on the arena's screen (camera at the
      * level's end, $1D82) while a stage boss's controller ($6C) waits for
      * that camera: P1's camera alone stops short of it (save3: Mickey at
@@ -271,6 +266,7 @@ void on_cam_out(CpuState *c, uint32_t pc)
     if (s_split && !alive(0) && alive(1) && s_in_level && !g_ram[0x1D8D]) {
         int cx, cy;
         cam2_pos(&cx, &cy);
+        cx = lock_reach_cam(rd16(CO_CAM + 5), cx);
         if (cx != rd16(0x1AF1) || cy != rd16(0x1AF5)) MickeyWsCamSnap();   /* the streaming rebuilds rows too */
         wr16(0x1AF1, (uint16_t)cx);
         wr16(0x1AF5, (uint16_t)cy);
@@ -294,6 +290,8 @@ void on_cam_out(CpuState *c, uint32_t pc)
          * arena's screen, the camera goes there. */
         int cmax = rd16(0x1D82);
         if (cmax >= lo && cmax <= hi && stage_boss_waiting()) cam = cmax;
+        /* Stage $08: the same, its lock ($300) is short of the level's end. */
+        else cam = lock_pull_cam(cam);
         if (lo <= hi) {
             int t = cam < lo ? lo : cam > hi ? hi : cam;
             int step = t - old;
@@ -304,4 +302,11 @@ void on_cam_out(CpuState *c, uint32_t pc)
         if (cam < 0) cam = 0;
         wr16(0x1AF1, (uint16_t)cam);
     }
+}
+
+void on_cam_out(CpuState *c, uint32_t pc)
+{
+    (void)c;
+    cam_out(pc);
+    if (s_coop_on && g_ram[CO_ACTIVE] && !s_cam_hold) lock_cam_y();
 }
